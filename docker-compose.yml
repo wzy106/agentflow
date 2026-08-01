@@ -1,0 +1,30 @@
+# ====== AgentFlow Docker Compose ======
+# docker compose up -d      → 后台启动
+# docker compose down       → 停止并删除容器
+# docker compose up -d --build → 重新构建并启动（改了代码后）
+
+services:
+  agentflow:
+    build: .
+    container_name: agentflow
+    ports:
+      - "9000:9000"
+    # 从 .env 文件读取环境变量（API Key 等敏感信息不入镜像）
+    env_file:
+      - .env
+    # 覆盖 / 追加环境变量
+    environment:
+      - HOST=0.0.0.0
+      - PORT=9000
+      - RAG_DATA_DIR=/app/data/rag
+      # 覆盖 .env 里的 localhost（容器内 localhost 指向容器自己）
+      - OPENAI_BASE_URL=http://host.docker.internal:11434/v1
+    # 数据卷：RAG 知识库持久化到宿主机（容器删了数据还在）
+    volumes:
+      - ./data/rag:/app/data/rag
+      # 挂载本机已下载的 HuggingFace 模型缓存（避免容器内重新下载 2GB）
+      - ~/.cache/huggingface:/root/.cache/huggingface
+      # 日志落宿主机——容器删了/重建了日志还在，出问题能回头查（Day 25）
+      - ./logs:/app/logs
+    # 重启策略：崩了自动重启
+    restart: unless-stopped

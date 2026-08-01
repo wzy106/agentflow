@@ -1,0 +1,85 @@
+"""
+code_exec.py 单元测试 —— 异步子进程代码执行
+"""
+
+import pytest
+
+from code_exec import execute_code
+
+
+class TestExecuteCodeBasic:
+    """基本执行"""
+
+    @pytest.mark.asyncio
+    async def test_simple_print(self):
+        result = await execute_code("print('hello')")
+        assert "hello" in result
+
+    @pytest.mark.asyncio
+    async def test_math_calculation(self):
+        result = await execute_code("print(2 + 3 * 4)")
+        assert "14" in result
+
+    @pytest.mark.asyncio
+    async def test_fibonacci(self):
+        code = """
+a, b = 0, 1
+total = 0
+for _ in range(10):
+    a, b = b, a + b
+    total += a
+print(total)
+"""
+        result = await execute_code(code)
+        assert "143" in result  # 前10项和
+
+    @pytest.mark.asyncio
+    async def test_use_preamble_modules(self):
+        """preamble 自动导入的模块可用"""
+        result = await execute_code("print(math.sqrt(144))")
+        assert "12" in result
+
+    @pytest.mark.asyncio
+    async def test_multiline_code(self):
+        code = """
+for i in range(3):
+    print(f"line {i}")
+"""
+        result = await execute_code(code)
+        assert "line 0" in result
+        assert "line 1" in result
+        assert "line 2" in result
+
+
+class TestExecuteCodeEdgeCases:
+    """边界情况"""
+
+    @pytest.mark.asyncio
+    async def test_empty_code(self):
+        result = await execute_code("")
+        assert "错误" in result
+
+    @pytest.mark.asyncio
+    async def test_whitespace_only(self):
+        result = await execute_code("   \n  \t  ")
+        assert "错误" in result
+
+    @pytest.mark.asyncio
+    async def test_no_output_code(self):
+        """只计算不打印，返回 (无输出)"""
+        result = await execute_code("x = 1 + 1")
+        assert "无输出" in result
+
+
+class TestExecuteCodeErrors:
+    """错误处理"""
+
+    @pytest.mark.asyncio
+    async def test_syntax_error(self):
+        result = await execute_code("print(未完)")
+        assert "错误" in result.lower() or "Error" in result
+
+    @pytest.mark.asyncio
+    async def test_runtime_error(self):
+        result = await execute_code("print(1/0)")
+        assert "ZeroDivisionError" in result or "division by zero" in result.lower()

@@ -7,15 +7,16 @@ Day 1：Python 调用大模型 API
 # ====== 1. 导入 ======
 
 import os
+
 # os = Operating System（操作系统）。
 # 这里只用了 os.getenv() —— 从内存取出环境变量的值。
-
 from dotenv import load_dotenv
+
 # load_dotenv() 打开 .env 文件，把每行 KEY=VALUE 抄到内存里的 os.environ 字典。
 # 相当于"复印一份"—— .env 是原件（硬盘），os.environ 是复印件（内存）。
 # 之后 os.getenv("KEY") 从复印件取值，不再读硬盘。
-
 from openai import OpenAI
+
 # OpenAI 是通信协议的名字，不是"只能连 OpenAI 公司"。
 # 你改一下 base_url 就能连 DeepSeek / Ollama / 通义千问等任何兼容 OpenAI API 的服务。
 # 你的 Key 是 DeepSeek 的，地址是 DeepSeek 的——全程只跟 DeepSeek 通信。
@@ -34,7 +35,6 @@ client = OpenAI(
     api_key=os.getenv("OPENAI_API_KEY"),
     # 你的身份凭证，DeepSeek 靠这个知道你是谁、扣你多少额度。
     # 参数名 api_key 必须全小写——这是 OpenAI 库定死的，不能改。
-
     base_url=os.getenv("OPENAI_BASE_URL"),
     # 请求发到哪个地址。这里指向 DeepSeek 服务器而不是 OpenAI。
     # base_url 也必须全小写。
@@ -45,18 +45,15 @@ client = OpenAI(
 # ====== 4. 发消息给 AI ======
 
 response = client.chat.completions.create(
-# response 是变量名，你可以自己起（如 result、jieguo 都行）。
-# .chat.completions.create 是固定的调用链，一个字母不能改——这是 OpenAI 库规定的。
-
+    # response 是变量名，你可以自己起（如 result、jieguo 都行）。
+    # .chat.completions.create 是固定的调用链，一个字母不能改——这是 OpenAI 库规定的。
     model=os.getenv("OPENAI_MODEL"),
     # 用哪个模型，这里从 .env 读取 "deepseek-chat"
-
     messages=[
         {"role": "system", "content": "你是我的女朋友，说话非常萌，且甜甜的，但要回答对我的问题哦"},
         # role: "system" → 你给 AI 定的人设/规则。
         # 可以换成任何描述："你是猫"、"你是数学老师"、"你只回答10个字以内"……
         # system 越具体，AI 行为越可控。
-
         {"role": "user", "content": "你好，1314乘520等于几"},
         # role: "user" → 用户问的问题。
         # messages 是一个列表，AI 按顺序阅读全部消息后生成回复。

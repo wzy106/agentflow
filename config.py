@@ -27,6 +27,7 @@ Day 20：统一配置管理 —— 一处改，处处生效
 """
 
 import os
+
 from dotenv import load_dotenv
 
 # ========== 第 1 步：把 .env 文件内容加载到 os.environ ==========
@@ -76,11 +77,28 @@ class Config:
     host = os.getenv("HOST", "0.0.0.0")
     port = int(os.getenv("PORT", "9000"))
 
+    # ========== Log 配置（Day 25） ==========
+    # log_level：日志级别门槛，低于它的日志直接丢弃。
+    #   DEBUG < INFO < WARNING < ERROR < CRITICAL
+    #   开发排障用 DEBUG，日常运行用 INFO。
+    log_level = os.getenv("LOG_LEVEL", "INFO")
+    # log_dir：日志文件存放目录（不存在会自动创建）
+    log_dir = os.getenv("LOG_DIR", "./logs")
+    # log_max_bytes：单个日志文件的最大字节数，超过就轮转（rotate）
+    # 5242880 = 5 * 1024 * 1024 = 5MB
+    log_max_bytes = int(os.getenv("LOG_MAX_BYTES", "5242880"))
+    # log_backup_count：轮转时保留几个旧文件（agent.log.1 ~ agent.log.3）
+    # 超过数量最老的被删——防止日志无限占满硬盘
+    log_backup_count = int(os.getenv("LOG_BACKUP_COUNT", "3"))
+
     # ========== System Prompt ==========
     system_prompt = os.getenv(
-        "SYSTEM_PROMPT",
-        "你是一个助手。遇到计算、搜索、代码执行必须用工具。用中文回答。"
+        "SYSTEM_PROMPT", "你是一个助手。遇到计算、搜索、代码执行必须用工具。用中文回答。"
     )
+
+    # ========== Guard 配置（Day 51） ==========
+    # 是否启用安全护栏（输入检测 + 输出审核 + 会话追踪）
+    guard_enabled = os.getenv("GUARD_ENABLED", "true").lower() in ("true", "1", "yes")
 
 
 # ========== 第 2 步：创建单例，供其他模块导入 ==========
@@ -131,3 +149,13 @@ config = Config()
 #     不需要改的就用默认值。这叫"约定大于配置"：
 #       开发环境：.env 只写 API Key + URL + 模型名
 #       生产环境：.env 可以覆盖更多（如 MAX_STEPS、TEMPERATURE）
+#
+# Q8: 日志配置为什么也放 config.py 而不是写死在 logger.py？（Day 25）
+# A8: 和其他配置同一个理由——单点真理。生产环境想把日志级别从 INFO 降到
+#     DEBUG 排障，只需在 .env 加一行 LOG_LEVEL=DEBUG 重启，不用改代码。
+#     Docker 里更方便：docker-compose.yml 的 env_file 直接注入，镜像都不用重新构建。
+#
+# Q9: LOG_MAX_BYTES 为什么存字节数而不是 "5MB" 这种人类可读格式？
+# A9: 标准库 RotatingFileHandler 的 maxBytes 参数只认整数字节。
+#     解析 "5MB" 字符串需要自己写转换逻辑——多余代码多余 bug。
+#     loguru 支持 rotation="5 MB" 是它内部帮你做了解析，标准库没有这层糖。

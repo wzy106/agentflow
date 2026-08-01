@@ -1,0 +1,31 @@
+[tool.black]
+line-length = 100
+target-version = ["py310"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes (未使用 import / 未定义变量 等)
+    "I",   # isort (import 排序)
+    "N",   # pep8-naming (命名规范)
+    "UP",  # pyupgrade (建议用新版 Python 语法)
+    "B",   # flake8-bugbear (常见 bug 模式)
+    "SIM", # flake8-simplify (简化写法建议)
+]
+ignore = [
+    "E501",  # 行过长（交给 black 格式化控制）
+    "B008",  # 函数参数默认值里调 .call()（FastAPI Depends 的正常用法）
+]
+
+[tool.ruff.lint.per-file-ignores]
+"day1.py" = ["N", "F401", "E402"]
+"tests/**/*.py" = ["N", "S101", "INP001"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"

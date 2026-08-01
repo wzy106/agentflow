@@ -6,15 +6,22 @@ Day 18 升级为向量语义匹配——意思相近就能搜到，重启数据�
 """
 
 import os
+
 # 国内镜像必须在 import sentence_transformers 之前设置！
 os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
 
-import re
 import pickle
-import numpy as np
+import re
+
 import faiss
+import numpy as np
 from sentence_transformers import SentenceTransformer
+
 from config import config
+from logger import get_logger
+
+logger = get_logger(__name__)
+# __name__ = "rag" → logger 名字 "agent.rag"
 
 
 class VectorRAG:
@@ -22,7 +29,7 @@ class VectorRAG:
 
     def __init__(self, model_name: str = "all-MiniLM-L6-v2", data_dir: str = "./data/rag"):
         # 加载 embedding 模型（第一次从镜像下载，之后从本地加载）
-        print("正在加载 embedding 模型...")
+        logger.info("正在加载 embedding 模型：%s ...", model_name)
         self.model = SentenceTransformer(model_name)
         self.dim = self.model.get_embedding_dimension()  # 384
 
@@ -32,8 +39,8 @@ class VectorRAG:
         # self.dim = 384 维
 
         # 文档元数据
-        self.chunks = []       # 文档块原文
-        self.sources = []      # 每块来源
+        self.chunks = []  # 文档块原文
+        self.sources = []  # 每块来源
 
         # 持久化路径
         self.data_dir = data_dir
@@ -70,30 +77,40 @@ class VectorRAG:
         # 保存到硬盘（重启不丢）
         self._save()
 
+        logger.info(
+            "RAG 入库：%d 个新文档块（来源：%s），当前共 %d 块",
+            len(new_chunks),
+            source,
+            len(self.chunks),
+        )
         return len(new_chunks)
 
-    def retrieve(self, query: str, top_k: int = 3) -> list[str]:
-        """问题 → 向量 → FAISS 找最近的几个 → 返回原文"""
+    def retrieve(self, query: str, top_k: int = 3, distance_threshold: float = 1.2) -> list[str]:
+        """问题 → 向量 → FAISS 找最近的几个 → 距离过滤 → 返回原文
+
+        distance_threshold: L2 距离上限，超过此值的结果会被丢弃。
+        1.2 是经验值——同一主题的中文文本距离通常在 0.3~1.2 之间，
+        不相关内容距离通常 > 1.3。
+        """
         if self.index.ntotal == 0:
             return []
 
-        # 问题变成向量
         query_vec = self.model.encode([query]).astype(np.float32)
-        # query_vec.shape = (1, 384)
 
-        # FAISS 搜索最近的 top_k 个
         k = min(top_k, self.index.ntotal)
         distances, indices = self.index.search(query_vec, k)
-        # distances = [[0.03, 0.15, 0.82]]  ← 距离，越小越相关
-        # indices   = [[2, 0, 5]]            ← 对应 chunks 列表的索引
 
         results = []
         for i, idx in enumerate(indices[0]):
             if idx >= 0 and idx < len(self.chunks):
-                src = self.sources[idx]
                 dist = round(float(distances[0][i]), 4)
+                if dist > distance_threshold:
+                    continue  # 距离太远——不相关内容，跳过
+                src = self.sources[idx]
                 results.append(f"[来源：{src}] (相关度：{dist})\n{self.chunks[idx]}")
 
+        # DEBUG：检索细节，平时不看，调阈值/查"为什么没搜到"时开 DEBUG 看
+        logger.debug("RAG 检索：query=%r，命中 %d/%d 条", query, len(results), k)
         return results
 
     def _save(self) -> None:
@@ -104,6 +121,7 @@ class VectorRAG:
         faiss.write_index(self.index, idx_path)
         with open(meta_path, "wb") as f:
             pickle.dump({"chunks": self.chunks, "sources": self.sources}, f)
+        logger.debug("RAG 索引已保存到 %s", self.data_dir)
 
     def _load(self) -> None:
         """从硬盘加载——如果有的话"""
@@ -116,7 +134,7 @@ class VectorRAG:
                 meta = pickle.load(f)
                 self.chunks = meta["chunks"]
                 self.sources = meta["sources"]
-            print(f"从硬盘加载了 {len(self.chunks)} 个文档块")
+            logger.info("从硬盘加载了 %d 个文档块", len(self.chunks))
 
     def clear(self) -> None:
         """清空全部——内存 + 硬盘"""
@@ -179,9 +197,12 @@ rag = VectorRAG(model_name=config.embedding_model, data_dir=config.rag_data_dir)
 #     Python 写法：sum((a-b)**2 for a,b in zip(v1,v2))**0.5
 #     zip() 配对 → (a-b)**2 差的平方 → sum() 求和 → **0.5 开根号
 #
-# Q9: 为什么测试 3（"今天天气怎么样"）也返回了结果？
+# Q9: 为什么测试 3（"今天天气怎么样"）也返回了结果？（已修复）
 # A9: FAISS 总是返回最近的 top_k 个，不管多远。知识库只有一块——
-#     不管问什么都返回那一块。加距离阈值过滤（距离>1.2就不返回）可以解决。
+#     不管问什么都返回那一块。
+#     修复方案：retrieve() 加了 distance_threshold=1.2 参数，
+#     L2 距离超过 1.2 的结果直接丢弃。同主题中文文本距离 0.3~1.2，
+#     不相关内容通常 > 1.3。
 #
 # Q10: pickle 存了什么？存在哪？
 # A10: _save() 存两个文件到 ./data/rag/：
