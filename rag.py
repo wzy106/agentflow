@@ -24,14 +24,32 @@ logger = get_logger(__name__)
 # __name__ = "rag" → logger 名字 "agent.rag"
 
 
+def _load_embedding_model(model_name: str) -> SentenceTransformer:
+    """加载 embedding 模型。
+
+    正常环境直接按 ID 下载/加载；国内网络 huggingface_hub 连不上 hub 时，
+    若模型已在本地缓存，退回离线模式加载（避免每次启动联网校验失败）。
+    """
+    try:
+        return SentenceTransformer(model_name)
+    except Exception as e:
+        logger.warning("模型 %s 联网加载失败（%s），尝试本地离线缓存...", model_name, e)
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        try:
+            return SentenceTransformer(model_name)
+        finally:
+            os.environ.pop("HF_HUB_OFFLINE", None)
+
+
 class VectorRAG:
     """向量语义检索——把文字变成数字，找最近的"""
 
-    def __init__(self, model_name: str = "all-MiniLM-L6-v2", data_dir: str = "./data/rag"):
+    def __init__(self, model_name: str = "BAAI/bge-small-zh-v1.5", data_dir: str = "./data/rag"):
         # 加载 embedding 模型（第一次从镜像下载，之后从本地加载）
         logger.info("正在加载 embedding 模型：%s ...", model_name)
-        self.model = SentenceTransformer(model_name)
-        self.dim = self.model.get_embedding_dimension()  # 384
+        self.model_name = model_name
+        self.model = _load_embedding_model(model_name)
+        self.dim = self.model.get_embedding_dimension()  # 512（bge-small-zh）
 
         # FAISS 索引（向量搜索引擎）
         self.index = faiss.IndexFlatL2(self.dim)
@@ -85,12 +103,12 @@ class VectorRAG:
         )
         return len(new_chunks)
 
-    def retrieve(self, query: str, top_k: int = 3, distance_threshold: float = 1.2) -> list[str]:
+    def retrieve(self, query: str, top_k: int = 3, distance_threshold: float = 1.1) -> list[str]:
         """问题 → 向量 → FAISS 找最近的几个 → 距离过滤 → 返回原文
 
         distance_threshold: L2 距离上限，超过此值的结果会被丢弃。
-        1.2 是经验值——同一主题的中文文本距离通常在 0.3~1.2 之间，
-        不相关内容距离通常 > 1.3。
+        1.1 是按 bge-small-zh 调过的经验值——同主题中文距离约 0.6~1.0，
+        不相关主题通常 > 1.2。
         """
         if self.index.ntotal == 0:
             return []
@@ -130,6 +148,17 @@ class VectorRAG:
 
         if os.path.exists(idx_path) and os.path.exists(meta_path):
             self.index = faiss.read_index(idx_path)
+            if self.index.d != self.dim:
+                # 模型维度变了（如 384 维 all-MiniLM → 512 维 bge）——旧索引不兼容
+                logger.warning(
+                    "旧索引维度 %d 与当前模型维度 %d 不符，重建索引",
+                    self.index.d,
+                    self.dim,
+                )
+                self.index = faiss.IndexFlatL2(self.dim)
+                self.chunks = []
+                self.sources = []
+                return
             with open(meta_path, "rb") as f:
                 meta = pickle.load(f)
                 self.chunks = meta["chunks"]

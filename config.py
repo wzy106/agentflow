@@ -67,7 +67,9 @@ class Config:
     max_tokens = int(os.getenv("MAX_TOKENS", "4096"))
 
     # ========== RAG 配置 ==========
-    embedding_model = os.getenv("EMBEDDING_MODEL", "all-MiniLM-L6-v2")
+    # 默认用中文 embedding 模型（BAAI/bge-small-zh-v1.5，512维）。
+    # 相比 all-MiniLM-L6-v2（英文模型），中文检索质量明显更好。
+    embedding_model = os.getenv("EMBEDDING_MODEL", "BAAI/bge-small-zh-v1.5")
     rag_data_dir = os.getenv("RAG_DATA_DIR", "./data/rag")
 
     # ========== Auth 配置（空字符串 = 不启用认证） ==========

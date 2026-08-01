@@ -11,8 +11,10 @@ class TestVectorRAGInit:
     def test_rag_has_model(self, clean_rag):
         assert clean_rag.model is not None
 
-    def test_rag_dimension_is_384(self, clean_rag):
-        assert clean_rag.dim == 384
+    def test_rag_dimension_matches_model(self, clean_rag):
+        """维度必须与当前 embedding 模型一致（换模型后不再硬编码 384）"""
+        assert clean_rag.dim == clean_rag.model.get_embedding_dimension()
+        assert clean_rag.dim > 0
 
     def test_rag_has_index(self, clean_rag):
         assert clean_rag.index is not None
