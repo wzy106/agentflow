@@ -1,196 +1,234 @@
-# 🤖 AgentFlow — AI Agent 框架
-
-**从零实现的轻量级 AI Agent 框架，支持多工具自动调用、流式对话和文档检索。**
+# AgentFlow — 从零实现的 AI Agent 框架
 
 [![Python](https://img.shields.io/badge/Python-3.10+-blue)](https://python.org)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.110+-009688)](https://fastapi.tiangolo.com)
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 
----
-
-## 📖 项目简介
-
-AgentFlow 是一个教学级 AI Agent 框架。普通的 AI 聊天只能回答问题，这个 Agent 可以**自己调用工具**——计算、搜索互联网、执行代码——然后汇总结果回答用户。
-
-**核心思路**：让 AI 从"只会说"变成"可以做"。
+**教学级 AI Agent 框架 + 校园二手交易防骗平台。从 ReAct 循环到多 Agent 协作，全部从零手写。**
 
 ---
 
-## 🎯 功能演示
+## 项目组合
 
-```
-用户：12345 × 67890 等于多少？
-Agent：[调 calculate 工具] → 838,102,050
-
-用户：搜索 Python 最新版本
-Agent：[调 web_search 工具] → 返回搜索结果
-
-用户：写一段代码算斐波那契数列前 20 项的和
-Agent：[调 execute_code 工具] → 运行代码 → 10945
-```
+| 项目 | 定位 | 证明什么 |
+|------|------|---------|
+| **AgentFlow** | 通用 Agent 框架 | 底层能力：ReAct、工具系统、沙箱、RAG、SSE |
+| **校园多 Agent 安全平台** | 防骗场景落地 | 架构能力：调度/协作/安全 + 真实场景 |
 
 ---
 
-## 🏗️ 架构设计
+## 架构图
 
 ```
-┌─────────────────────────────────────────┐
-│              浏览器（网页界面）              │
-│          http://localhost:8000            │
-└──────────────────┬──────────────────────┘
-                   │ SSE 流式推送
-┌──────────────────▼──────────────────────┐
-│          FastAPI 后端（server.py）         │
-│   GET  /         →  返回网页              │
-│   POST /chat     →  对话接口（SSE）        │
-└──────────────────┬──────────────────────┘
-                   │
-┌──────────────────▼──────────────────────┐
-│            Agent 核心（ReAct 循环）         │
-│                                          │
-│   while 未完成:                           │
-│     ① Think：发给 LLM，决定要干嘛          │
-│     ② Act  ：调用工具（计算/搜索/代码执行）  │
-│     ③ Observe：把工具结果还给 LLM          │
-│     → LLM 有足够信息则输出最终答案          │
-└──────────────────┬──────────────────────┘
-                   │
-     ┌─────────────┼─────────────┐
-     ▼             ▼             ▼
-┌─────────┐  ┌─────────┐  ┌─────────┐
-│ 计算器   │  │ 搜索工具  │  │ 代码执行  │
-│ 四层沙箱  │  │ DuckDuckGo│  │ 子进程隔离 │
-└─────────┘  └─────────┘  └─────────┘
+浏览器 (localhost:9000)
+  ↕ SSE 流式
+FastAPI server.py
+  ├── /chat → Agent 类（单 Agent ReAct 循环）
+  └── /orchestrate → Orchestrator（多 Agent 调度）
+                         ├── decompose: LLM 拆任务
+                         ├── dispatch: asyncio.gather 并行分派
+                         │    ├── search  (web_search + search_docs)
+                         │    ├── analyze (calculate + compare_price)
+                         │    └── audit   (check_fraud_risk)
+                         └── summarize: LLM 汇总
+
+Agent 核心
+  ├── ReAct 循环: Think → Act → Observe → Answer
+  ├── 工具注册表: 插件式，加工具不改核心代码
+  ├── 对话记忆: 滑动窗口 + 上下文裁剪
+  ├── 模型降级: 主模型失败自动切换备用
+  └── 工具重试: 失败自动重试 3 次
+
+安全沙箱
+  ├── 计算器: 白名单 → compile → co_names → 空 __builtins__
+  ├── 代码执行: 子进程隔离 + asyncio 双层超时
+  └── 输入过滤: prompt 注入拦截 + 输出审核
+
+RAG 向量检索
+  ├── sentence-transformers (embedding)
+  ├── FAISS (向量索引)
+  └── pickle (持久化)
 ```
 
 ---
 
-## 📂 项目结构
+## 防骗流水线
+
+```
+用户发一条二手信息 →
+  ① Orchestrator 拆为 3 个子任务
+  ② search   Agent → web_search 查市场行情
+     analyze  Agent → compare_price 对比价格偏离
+     audit    Agent → check_fraud_risk 扫描诈骗话术（12条规则）
+  ③ 汇总 → 风险评估报告（价格异常 + 诈骗信号 + 综合风险等级）
+```
+
+### 诈骗规则覆盖
+
+| 规则类型 | 示例关键词 | 风险等级 |
+|---------|-----------|:--:|
+| 引导私下交易 | 加微信、加QQ私聊 | 高危 |
+| 预付款诈骗 | 先付款、先付钱、预付全款 | 高危 |
+| 绕过平台 | 不走平台、私下交易、微信直接转 | 高危 |
+| 钓鱼链接 | 非白名单域名的 URL | 高危 |
+| 投资诈骗 | 保证收益、稳赚不赔、躺赚 | 高危 |
+| 信息窃取 | 验证码发我、身份证号发 | 高危 |
+| 冒充官方 | 平台客服、账户异常 | 高危 |
+| 押金诈骗 | 保证金、定金、诚意金 | 高危 |
+| 扫码钓鱼 | 扫码入群、扫码领取 | 高危 |
+| 紧迫话术 | 仅剩、错过就没了、手慢无 | 中危 |
+| 运费诈骗 | 先付运费、货到付款+运费 | 中危 |
+| 虚假免费 | 免费送、付邮送、白送 | 中危 |
+
+---
+
+## 评测数据
+
+110 条标注测试用例，qwen2.5:7b，全量自动化评测：
+
+| 类别 | 数量 | 工具准确率 | 关键词命中 |
+|------|:--:|:--:|:--:|
+| 计算 | 50 | 100.0% | 84.4% |
+| RAG 检索 | 20 | 70.0% | 16.7% |
+| 对话 | 20 | 95.0% | 70.7% |
+| 欺诈检测 | 20 | 90.0% | 43.8% |
+| **总计** | **110** | **91.1%** | **53.5%** |
+
+欺诈检测专项：
+
+| 指标 | 数值 |
+|------|:--:|
+| 精确率 (Precision) | 72.2% |
+| 召回率 (Recall) | 100.0% |
+| F1 分数 | 0.84 |
+| 平均响应时间 | 5.36s |
+
+---
+
+## 项目结构
 
 ```
 myagent/
-├── server.py            ← Web 服务入口（FastAPI + SSE）
-├── agent.py             ← Agent 核心（ReAct 循环）
-├── tools.py             ← 工具注册表（插件式管理）
-├── calculator.py        ← 安全计算器（四层沙箱）
-├── web_search.py        ← 网络搜索工具
-├── code_exec.py         ← 代码执行工具（子进程隔离）
-├── .env.example         ← 环境变量模板
-├── requirements.txt     ← Python 依赖
-└── README.md            ← 本文件
+├── server.py             ← FastAPI Web 服务 + SSE 流式 + 网页界面
+├── agent.py              ← Agent 核心：ReAct 循环 + 模型降级
+├── orchestrator.py       ← 多 Agent 调度器：拆 → 派 → 合
+├── agent_factory.py      ← Agent 工厂：蓝图 + 缓存 + 动态创建
+├── tools.py              ← 工具注册表：register + execute + 重试
+├── calculator.py         ← 安全计算器：四层沙箱
+├── web_search.py         ← DuckDuckGo 网页搜索
+├── code_exec.py          ← 子进程代码执行 + 双层超时
+├── rag.py                ← FAISS 向量 RAG + pickle 持久化
+├── memory.py             ← 对话记忆 + 滑动窗口
+├── config.py             ← 统一配置管理
+├── logger.py             ← 日志系统：命名树 + 轮转文件
+├── fraud_rules.py        ← 12 条诈骗规则 + check_fraud_risk
+├── fraud_pipeline.py     ← 防骗流水线（多 Agent 协作入口）
+├── price_compare.py      ← 二手比价（RAG 市场价 + 偏离计算）
+├── eval.py               ← 自动化评测脚本
+├── eval_dataset.py       ← 110 条标注测试用例
+├── Dockerfile            ← 容器化构建
+├── docker-compose.yml    ← 一键编排
+├── requirements.txt      ← Python 依赖
+└── tests/                ← pytest 单元测试（116+ tests）
 ```
 
 ---
 
-## 🚀 快速开始
+## 快速开始
 
-### 1. 环境要求
+### 1. 环境
 
-- Python 3.10 或更高版本
-- DeepSeek API Key（或 OpenAI / Ollama）
+- Python 3.10+
+- Ollama（本地）或 DeepSeek API
 
-### 2. 安装依赖
+### 2. 安装
 
 ```bash
 pip install -r requirements.txt
 ```
 
-### 3. 配置 API Key
+### 3. 配置
 
-创建 `.env` 文件，填入你的 Key：
-
-```ini
-OPENAI_API_KEY=sk-你的Key
-OPENAI_BASE_URL=https://api.deepseek.com/v1
-OPENAI_MODEL=deepseek-chat
+```bash
+# .env
+OPENAI_API_KEY=ollama
+OPENAI_BASE_URL=http://localhost:11434/v1
+OPENAI_MODEL=qwen2.5:7b
 ```
 
 ### 4. 启动
 
 ```bash
-python server.py
+python server.py           # Web 服务 → http://localhost:9000
 ```
 
-看到以下输出表示启动成功：
+### 5. 跑评测
 
+```bash
+python eval.py             # 全量 110 条评测
+python eval.py --quick     # 快速模式（每类 5 条）
 ```
-INFO:     Uvicorn running on http://0.0.0.0:8000
+
+### ⚠️ 安全提示（部署前必读）
+
+默认配置 `HOST=0.0.0.0` + **未设置 `API_AUTH_KEY` 时认证完全关闭**，且工具包含 `execute_code`（子进程任意代码执行）与 `/rag/upload` 文档上传。**直接按默认配置启动 = 对网络开放一个无鉴权、可执行任意代码的服务。**
+
+- 本机开发 / 学习：没问题，`localhost` 只有你自己能访问。
+- 局域网 / 公网演示：**务必先在 `.env` 设置 `API_AUTH_KEY`**，否则任何能访问 9000 端口的人都能执行代码。
+
+```bash
+# .env 增加一行
+API_AUTH_KEY=换成你自己的强随机串
 ```
-
-### 5. 打开浏览器
-
-访问 **http://localhost:8000**，开始对话。
 
 ---
 
-## 🔧 工具系统
+## 核心技术
 
-Agent 的核心能力来自**可插拔的工具系统**。新增工具只需写一个函数 + 一行注册，不改 `agent.py`。
+### ReAct 循环
+LLM 不是一次性回答——多轮 Think → Act → Observe，直到信息足够才输出答案。支持最大步数限制和提前退出。
 
-### 已内置的 3 个工具
+### 工具注册表
+新增工具不改 `agent.py`。`register(name, desc, params, func)` 同步更新 `_tools`（执行用）和 `_schemas`（给 LLM 看），遵循开闭原则。
 
-| 工具 | 功能 | 安全机制 |
-|------|------|---------|
-| `calculate` | 数学表达式计算 | 四层沙箱：白名单 + compile 检查 + co_names 验证 + 空 __builtins__ |
-| `web_search` | 互联网搜索 | DuckDuckGo 免费 API |
-| `execute_code` | Python 代码执行 | 子进程隔离 + asyncio 超时 kill |
+### 多 Agent 调度
+Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。每个 Agent 有独立工具集、温度和记忆，互不干扰。
 
----
-
-## 🧠 核心技术点
-
-### 1. ReAct 循环
-
-```
-Think（思考）     →  LLM 分析问题，决定是否需要工具
-Act（行动）       →  调用 LLM 指定的工具
-Observe（观察）   →  把工具结果还给 LLM
-Repeat（重复）    →  LLM 判断是否还需要更多工具，否则输出最终答案
-```
-
-### 2. Function Calling
-
-- 把工具的"说明书"（name、description、parameters）传给 LLM
-- LLM 返回 `tool_calls`：工具名 + 参数
-- 程序执行工具，结果塞回对话历史
-- LLM 看结果后生成最终回复
-
-### 3. 注册表模式
-
-- 全局字典存储 工具名 → 函数 的映射
-- `register()` 添加工具，`execute()` 按名字调用
-- 遵循开闭原则——对扩展开放，对修改封闭
-
-### 4. SSE 流式推送
-
-对话接口使用 Server-Sent Events，服务器边生成边推送，用户实时看到"思考 → 调工具 → 结果 → 总结"。
+### 安全沙箱
+- 计算器：白名单 → compile → co_names 审查 → 空 __builtins__
+- 代码执行：子进程隔离 + asyncio 超时自动 kill
+- 输入过滤：prompt 注入拦截
 
 ---
 
-## 🛠 技术栈
+## 技术栈
 
 | 技术 | 用途 |
 |------|------|
-| **Python 3.10+** | 主语言 |
-| **FastAPI** | Web 框架 |
-| **Uvicorn** | ASGI 服务器 |
-| **OpenAI SDK** | LLM 调用（兼容 DeepSeek/Ollama） |
-| **SSE** | 流式推送 |
-| **DuckDuckGo Search** | 免费网络搜索 |
-| **asyncio** | 异步编程 |
+| Python 3.10+ | 主语言 |
+| FastAPI + Uvicorn | Web 服务 + SSE 流式 |
+| OpenAI SDK | LLM 调用（兼容 Ollama/DeepSeek） |
+| FAISS + sentence-transformers | 向量检索 (RAG) |
+| DuckDuckGo Search | 免费网页搜索 |
+| asyncio | 异步编程 |
+| Docker + docker-compose | 容器化部署 |
+| pytest | 单元测试 (116+ tests) |
+| black + ruff | 代码规范 |
 
 ---
 
-## 📊 项目亮点（简历可用）
+## 面试亮点
 
 > - 从零实现 ReAct 模式 AI Agent，支持 Think→Act→Observe 多轮推理
-> - 设计插件式工具系统，新增工具不改核心代码
-> - 实现安全计算沙箱（四层防护）和子进程代码执行（隔离+超时 kill）
-> - 基于 SSE 协议实现 Agent 推理过程的实时流式推送
-> - 全链路异步架构（asyncio + FastAPI）
+> - 设计多 Agent 调度系统（Orchestrator Pattern），3 个专家 Agent 并行协作
+> - 实现安全沙箱：四层计算防护 + 子进程代码隔离 + 输入/输出安全过滤
+> - 基于 FAISS 实现向量语义检索 RAG，支持文档上传与持久化
+> - 落地校园二手交易防骗场景：12 条诈骗规则 + 比价预警 + 端到端风险评估
+> - 构建 Agent 评测框架：110 条标注用例，工具准确率 91.1%，欺诈 F1=0.84
+> - 全链路异步架构 + Docker 容器化 + 116+ 单元测试 + 日志轮转
 
 ---
 
-## 📝 License
+## License
 
 MIT
