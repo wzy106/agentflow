@@ -7,17 +7,22 @@ Day 5：网络搜索工具
 
 
 def web_search(query: str, max_results: int = 3) -> str:
-#               ^^^^^^^^^^^  ^^^^^^^^^^^^^^^^^^^^^^^^
-#          参数：搜索关键词          参数：最多返回几条，默认 3
-#          : str = 传字符串          : int = 3 = 默认值（不传自动用 3）
-#                                              -> str = 返回值是字符串
+    #               ^^^^^^^^^^^  ^^^^^^^^^^^^^^^^^^^^^^^^
+    #          参数：搜索关键词          参数：最多返回几条，默认 3
+    #          : str = 传字符串          : int = 3 = 默认值（不传自动用 3）
+    #                                              -> str = 返回值是字符串
     """搜索互联网，返回结果摘要"""
 
     try:
         # ====== 在函数内部 import ======
         # 好处：只有调用这个函数时才加载模块。
         # 如果用户没装这个库但也没用到搜索功能，不会报错。
-        from duckduckgo_search import DDGS
+        # 注意：duckduckgo_search 包已改名为 ddgs（新版优先，旧版兜底）。
+        try:
+            from ddgs import DDGS
+        except ImportError:
+            from duckduckgo_search import DDGS
+
         # DDGS = DuckDuckGo Search 的客户端类
 
         # ====== 搜索结果列表 ======
@@ -49,9 +54,7 @@ def web_search(query: str, max_results: int = 3) -> str:
                 #   r['title'] = 标题（字典取值）
                 #   \n = 换行符
                 # 拼成： [标题]\n网址\n摘要
-                results.append(
-                    f"[{r['title']}]\n{r['href']}\n{r['body']}"
-                )
+                results.append(f"[{r['title']}]\n{r['href']}\n{r['body']}")
                 # .append() = 往列表末尾加一个元素
 
         # ====== 无结果处理 ======

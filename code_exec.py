@@ -6,6 +6,7 @@ Day 5：代码执行工具（子进程沙箱）
 """
 
 import asyncio
+
 # asyncio = Python 自带的异步编程模块。
 # 本文件用它三个功能：
 #   1. asyncio.create_subprocess_exec() → 创建子进程
@@ -13,8 +14,8 @@ import asyncio
 #   3. asyncio.TimeoutError            → 超时的异常类型
 #
 # 课程归属：操作系统（并发/进程间通信）→ 大二下
-
 import sys
+
 # sys = Python 自带的系统信息模块。
 # 本文件只用 sys.executable —— 当前 Python 解释器的完整路径。
 # 例如你的电脑："D:\dev\python\python.exe"
@@ -24,14 +25,14 @@ import sys
 
 
 async def execute_code(code: str, timeout: int = 10) -> str:
-# ^^^^^              ^^^^         ^^^^^         ^^
-# async def = 异步函数  参数: 代码   参数: 超时秒数   -> 返回字符串
-# 可以"暂停"去          : str = 字符串  : int = 整数
-# 处理别的请求                        = 10 = 默认值
-#
-# async def 和 def 的区别：
-#   def f():     → 直接返回值，中间不能停
-#   async def f(): → 返回"协程对象"，里面可以用 await 暂停
+    # ^^^^^              ^^^^         ^^^^^         ^^
+    # async def = 异步函数  参数: 代码   参数: 超时秒数   -> 返回字符串
+    # 可以"暂停"去          : str = 字符串  : int = 整数
+    # 处理别的请求                        = 10 = 默认值
+    #
+    # async def 和 def 的区别：
+    #   def f():     → 直接返回值，中间不能停
+    #   async def f(): → 返回"协程对象"，里面可以用 await 暂停
 
     """在隔离的子进程中执行 Python 代码，返回输出"""
 
@@ -51,29 +52,26 @@ async def execute_code(code: str, timeout: int = 10) -> str:
     # itertools  → 迭代工具
     # collections→ 高级数据结构
 
+    proc = None  # 预声明：超时分支里要 kill 它（可能还没创建）
+
     try:
         # ====== 第一层 wait_for：控制子进程启动超时 ======
         proc = await asyncio.wait_for(
             #                          ↑ 给下面的操作加超时限制
             #                            5 秒内没启动起来 → 抛 TimeoutError
-
             # ====== 创建子进程 ======
             asyncio.create_subprocess_exec(
                 # ① 用哪个程序
                 sys.executable,
                 # 当前 Python 解释器的完整路径
-
                 # ② 运行方式：-c = 执行字符串而不是文件
                 "-c",
-
                 # ③ 执行的代码：preamble（import）+ AI 写的代码
                 preamble + code,
-
                 # ④ 标准输出：捕获 print() 出来的内容
                 stdout=asyncio.subprocess.PIPE,
                 # PIPE = 管道，把子进程的输出引导到主进程的变量里
                 # 没有 PIPE → 输出直接打印到终端，程序拿不到
-
                 # ⑤ 标准错误：捕获报错信息
                 stderr=asyncio.subprocess.PIPE,
             ),
@@ -86,7 +84,6 @@ async def execute_code(code: str, timeout: int = 10) -> str:
             # .communicate() = 等待子进程结束，一次性收回所有输出
             # 返回 (stdout, stderr) 两个字节串（bytes 类型）
             # 注意：是 b"5050" 不是 "5050"！b 前缀 = 字节串
-
             timeout=timeout,  # 默认 10 秒超时
         )
 
@@ -111,7 +108,15 @@ async def execute_code(code: str, timeout: int = 10) -> str:
 
     except asyncio.TimeoutError:
         # 第一层或第二层 wait_for 超时了
-        # 子进程被自动 kill，不会继续占用系统资源
+        # 注意：wait_for 只是"取消等待"，并不会自动杀掉子进程！
+        # 不 kill 的话，`while True: pass` 这类死循环会永远在后台占 CPU。
+        # 必须手动 kill + 回收，才能真正释放资源。
+        if proc is not None:
+            try:
+                proc.kill()
+                await proc.wait()  # 回收僵尸进程，防止资源泄漏
+            except Exception:
+                pass
         return f"错误：代码执行超时（>{timeout}秒）"
 
     except Exception as e:

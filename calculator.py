@@ -5,15 +5,99 @@ Day 2：安全计算器（四层沙箱）
 直接 eval() 能执行任何 Python 代码（包括删除文件）——这个计算器用四层防护阻止危险操作。
 """
 
+import ast
 import math
+import threading
+
+# ast → 解析表达式语法树，用于"计算量预检查"（拦截指数爆炸）
+# threading → 在守护线程里执行 eval，配合超时兜底
+
 # math 是 Python 自带的数学模块。里面有 sqrt、sin、cos、log、pi 等所有数学函数和常量。
 
 
+# ====== 防护层 5：计算量防护（拦截指数爆炸） ======
+# 前四层只防"危险代码"，不防"危险计算"：
+#   "10**10**10"、"math.factorial(10**8)" 没调用任何黑名单函数，
+#   却能 100% 占满 CPU、吃光内存。这里加两道防线：
+#   ① AST 预检查——一眼看出指数爆炸，直接拒绝（快）
+#   ② 守护线程超时——漏网的复杂度在 2 秒内被掐掉
+
+_CALC_TIMEOUT = 2.0  # 计算超时（秒）
+_MAX_RESULT_LEN = 1000  # 结果字符串最大长度（防止大数刷屏）
+
+# 指数 / 参数上限（超过就拒绝）——日常计算完全用不到这么大的数
+_MAX_POW_EXP = 1000  # 幂运算指数上限：2**1000 ≈ 3e301 已足够
+_MAX_BIGFUNC_ARG = 10000  # factorial/comb/perm 参数上限
+
+
+def _const_int(node):
+    """如果 AST 节点是整数常量，返回它的值；否则返回 None"""
+    if isinstance(node, ast.Constant) and isinstance(node.value, int):
+        return node.value
+    return None
+
+
+def _reject_dangerous(expression: str):
+    """AST 预检查，识别注定指数爆炸的表达式，返回拒绝原因或 None"""
+    try:
+        tree = ast.parse(expression, mode="eval")
+    except SyntaxError:
+        return None  # 语法错误交给后面的 compile() 处理
+
+    for node in ast.walk(tree):
+        # 幂运算：** 的指数必须是受控的小常量
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
+            exp = _const_int(node.right)
+            if exp is not None and exp > _MAX_POW_EXP:
+                return f"指数过大（{exp}），超出安全计算范围"
+            if exp is None:
+                return "禁止嵌套/动态幂运算（可能指数爆炸）"
+
+        # 危险函数：参数必须是受控的小常量
+        if isinstance(node, ast.Call):
+            name = node.func.id if isinstance(node.func, ast.Name) else None
+            if name in ("factorial", "comb", "perm"):
+                arg = _const_int(node.args[0]) if node.args else None
+                if arg is None or arg > _MAX_BIGFUNC_ARG:
+                    return f"{name} 参数过大或为复杂表达式，超出安全计算范围"
+            if name == "pow":
+                exp = _const_int(node.args[1]) if len(node.args) >= 2 else None
+                if exp is None or exp > _MAX_POW_EXP:
+                    return "pow 指数过大，超出安全计算范围"
+    return None
+
+
+def _eval_with_timeout(expression: str, allowed: dict, timeout: float = _CALC_TIMEOUT):
+    """在守护线程里执行 eval，超过 timeout 秒抛 TimeoutError。
+
+    Python 线程杀不掉，但 daemon=True 保证进程退出时不会因为残留线程卡住。
+    返回：计算结果；异常则原样抛出（由调用方统一转成错误文案）。
+    """
+    box = {}
+
+    def worker():
+        try:
+            box["result"] = eval(expression, {"__builtins__": {}}, allowed)
+        except BaseException as e:  # noqa: BLE001
+            box["error"] = e
+        finally:
+            box["done"] = True
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    t.join(timeout)
+    if not box.get("done"):
+        raise TimeoutError("计算超时")
+    if "error" in box:
+        raise box["error"]
+    return box["result"]
+
+
 def safe_calc(expression: str) -> str:
-#               ^^^^^^^^^^           ^^^^^^
-#          参数名: 类型注解             -> 返回值类型注解
-#          告诉读代码的人：传字符串进来，返回字符串出去。
-#          Python 不强制检查——你不写也能跑。写它是为了方便读代码 + VS Code 自动补全。
+    #               ^^^^^^^^^^           ^^^^^^
+    #          参数名: 类型注解             -> 返回值类型注解
+    #          告诉读代码的人：传字符串进来，返回字符串出去。
+    #          Python 不强制检查——你不写也能跑。写它是为了方便读代码 + VS Code 自动补全。
 
     """安全地计算一个数学表达式"""
     # 三引号字符串 = 文档字符串。Python 不执行它，纯粹给人看的。
@@ -43,9 +127,9 @@ def safe_calc(expression: str) -> str:
     #    Python 约定：_ 开头 = 内部私有属性，别碰（如 __name__、_private）
     #
     allowed = {k: v for k, v in math.__dict__.items() if not k.startswith("_")}
-    allowed["abs"] = abs      # 绝对值，不在 math 模块里，手动加
+    allowed["abs"] = abs  # 绝对值，不在 math 模块里，手动加
     allowed["round"] = round  # 四舍五入
-    allowed["pow"] = pow      # 幂运算
+    allowed["pow"] = pow  # 幂运算
 
     # ====== 防护层 2：编译检查 ======
     # compile(str, "<calc>", "eval")
@@ -94,11 +178,23 @@ def safe_calc(expression: str) -> str:
     # 为什么先 compile() 再 eval()？
     #   → 中间可以插 co_names 检查（第 3 层）。直接 eval(字符串) 就跳过这层了。
     #
+    # ====== 防护层 5：计算量防护 ======
+    # 语法合法、名字全白名单，不代表安全——"10**10**10" 能直接跑满 CPU。
+    # 先 AST 预检查拦截指数爆炸，再进守护线程执行（带超时兜底）。
+    danger = _reject_dangerous(expression)
+    if danger:
+        return f"错误：{danger}"
+
     try:
-        result = eval(code, {"__builtins__": {}}, allowed)
+        result = _eval_with_timeout(expression, allowed)
+        text = str(result)
+        if len(text) > _MAX_RESULT_LEN:
+            return f"错误：计算结果过大（{len(text)} 位），已阻止"
         return f"{expression} = {result}"
         # f-string：花括号里放变量，拼成一句话。
         # 例：expression="2+2", result=4 → "2+2 = 4"
+    except TimeoutError:
+        return "错误：计算超时（表达式可能过于复杂）"
     except Exception as e:
         return f"错误：{e}"
 
@@ -109,15 +205,15 @@ def safe_calc(expression: str) -> str:
 # 被 import（from calculator import safe_calc）→ False → 不执行测试
 if __name__ == "__main__":
     # 正常运算（四层全通过）
-    print(safe_calc("2 + 3 * 4"))          # → 14
-    print(safe_calc("sqrt(144) + 10"))     # → 22.0
-    print(safe_calc("35 * 9 / 5 + 32"))    # → 95.0
-    print(safe_calc("520*1314"))           # → 683280
+    print(safe_calc("2 + 3 * 4"))  # → 14
+    print(safe_calc("sqrt(144) + 10"))  # → 22.0
+    print(safe_calc("35 * 9 / 5 + 32"))  # → 95.0
+    print(safe_calc("520*1314"))  # → 683280
 
     # 危险操作（分别被不同防护层拦截）
     print(safe_calc("__import__('os').system('dir')"))  # 第 3 层：__import__ 不在白名单
-    print(safe_calc("open('secret.txt')"))              # 第 3 层：open 不在白名单
-    print(safe_calc("print('hello')"))                  # 第 2 层：print 是语句，compile("eval") 拒绝
+    print(safe_calc("open('secret.txt')"))  # 第 3 层：open 不在白名单
+    print(safe_calc("print('hello')"))  # 第 2 层：print 是语句，compile("eval") 拒绝
 
 
 # ====== Q&A 问答笔记 ======

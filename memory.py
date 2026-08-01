@@ -18,11 +18,9 @@ class ConversationMemory:
         """
         self.system_prompt = system_prompt
         self.max_messages = max_messages
-        self.messages = []          # 日记本内页，初始为空
-        if system_prompt:           # 如果给了规矩，写进第一页
-            self.messages.append({
-                "role": "system", "content": system_prompt
-            })
+        self.messages = []  # 日记本内页，初始为空
+        if system_prompt:  # 如果给了规矩，写进第一页
+            self.messages.append({"role": "system", "content": system_prompt})
 
     def add(self, role: str, content: str, **kwargs) -> None:
         """
@@ -32,17 +30,34 @@ class ConversationMemory:
         **kwargs：额外标签（如 tool_call_id）——有就贴上，没有就跳过
         """
         msg = {"role": role, "content": content}
-        msg.update(kwargs)          # update 是 Python 字典自带的方法——合并额外字段
+        msg.update(kwargs)  # update 是 Python 字典自带的方法——合并额外字段
         # 如果 kwargs 里有 tool_call_id，update 后 msg 里就多了一个 tool_call_id 字段
         # 如果 kwargs 是空的，update 什么也不加
         self.messages.append(msg)
-        self._trim()                # 写完了检查厚度——太厚就撕旧页
+        self._trim()  # 写完了检查厚度——太厚就撕旧页
+
+    @staticmethod
+    def _clean_window(msgs: list[dict]) -> list[dict]:
+        """修复滑动窗口截断导致的 tool_calls 序列断裂。
+
+        OpenAI API 要求 assistant(tool_calls) 必须紧跟其 tool 结果，
+        截断可能造成两种非法状态：
+          - 开头是无主 tool 结果（它对应的 assistant 已被裁掉）→ 删掉
+          - 末尾是悬空 assistant(tool_calls)（它的 tool 结果已被裁掉）→ 删掉
+        """
+        msgs = list(msgs)
+        while msgs and msgs[0].get("role") == "tool":
+            msgs.pop(0)
+        if msgs and msgs[-1].get("role") == "assistant" and msgs[-1].get("tool_calls"):
+            msgs.pop()
+        return msgs
 
     def get_messages(self) -> list[dict]:
-        """翻日记本。只给 AI 看最近 max_messages 条——滑动窗口"""
-        return self.messages[-self.max_messages:]
-        # [-20:] = 从倒数第 20 条到最末——太旧的自动掉出窗口
-        # 为什么限制长度？AI 有 token 上限，对话太长会超限
+        """翻日记本。只给 AI 看最近 max_messages 条——但规矩（system prompt）永远在第一页"""
+        msgs = self._clean_window(self.messages[-self.max_messages :])
+        if self.system_prompt and (not msgs or msgs[0].get("role") != "system"):
+            msgs.insert(0, {"role": "system", "content": self.system_prompt})
+        return msgs
 
     def add_user_message(self, text: str) -> None:
         """帮你记"用户说了什么"——不用手写 {"role":"user"}"""
@@ -61,11 +76,13 @@ class ConversationMemory:
 
     def add_tool_result(self, tool_call_id: str, result: str) -> None:
         """帮你记"工具执行结果"——贴上角色标签和调用 ID"""
-        self.messages.append({
-            "role": "tool",
-            "tool_call_id": tool_call_id,
-            "content": result,
-        })
+        self.messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": tool_call_id,
+                "content": result,
+            }
+        )
 
     def _trim(self) -> None:
         """
@@ -76,15 +93,15 @@ class ConversationMemory:
         """
         if len(self.messages) > self.max_messages * 2:
             keep = min(self.max_messages * 3 // 2, len(self.messages))
-            self.messages = self.messages[-keep:]
+            self.messages = self._clean_window(self.messages[-keep:])
+            if self.system_prompt and self.messages[0].get("role") != "system":
+                self.messages.insert(0, {"role": "system", "content": self.system_prompt})
 
     def clear(self) -> None:
         """换一本新日记本。清空全部内容，但规矩（system prompt）还在第一页。"""
         self.messages = []
         if self.system_prompt:
-            self.messages.append({
-                "role": "system", "content": self.system_prompt
-            })
+            self.messages.append({"role": "system", "content": self.system_prompt})
 
 
 # ====== 专有 vs 自己定义的 ======
