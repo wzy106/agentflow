@@ -106,8 +106,16 @@ def _run_coroutine(coro):
     return _executor.submit(asyncio.run, coro).result()
 
 
-def execute(name, **kwargs):
-    """按名字执行工具——失败自动重试 3 次（Day 19 升级）"""
+def execute(name, allowed_tools=None, **kwargs):
+    """按名字执行工具——失败自动重试 3 次（Day 19 升级）
+
+    allowed_tools: 调用方允许使用的工具名列表；非空时，未授权工具名会被拦截。
+    这是"执行层"的防御——即使 LLM 幻觉调用了未授权工具也不会真正执行，
+    而不只是"没把该工具的说明书给它看"。
+    """
+    if allowed_tools and name not in allowed_tools:
+        logger.warning("工具 %s 不在授权范围内，已拦截（允许：%s）", name, sorted(allowed_tools))
+        return f"错误：工具 {name} 未授权，当前 Agent 无权调用"
     func = _tools.get(name)
     if func is None:
         logger.error("未知工具：%s", name)

@@ -145,7 +145,7 @@ class Agent:
                 self.logger.info(
                     "[%s] 调用工具：%s(%s)", self.name, tc.function.name, tc.function.arguments
                 )
-                result = execute(tc.function.name, **args)
+                result = execute(tc.function.name, allowed_tools=self.allowed_tools, **args)
                 self.memory.add_tool_result(tc.id, result)
 
         self.logger.warning("[%s] 达到最大步数 %d 仍未完成", self.name, max_steps)

@@ -62,22 +62,69 @@ def get_session_memory(session_id: str = "") -> ConversationMemory:
     return entry[0]
 
 
-def _call_llm_with_fallback(messages, tools=None):
-    """调 LLM——主模型失败自动降级到备用模型（和 agent.py 口径一致）"""
+async def _stream_llm(messages, tools=None):
+    """流式调用 LLM，产出两类事件：
+
+    - ("delta", 文本增量)：边生成边推给前端，实现打字机效果
+    - ("final", 完整消息 dict)：流结束后返回 {"content": str, "tool_calls": [...] or None}
+
+    主模型在尚未产出任何文本前失败时，自动降级到备用模型；
+    流中途失败无法降级（前端已看到部分内容），直接 yield ("error", 信息)。
+    """
     models = [config.primary_model, config.backup_model]
     for model_name in models:
+        emitted = False
         try:
-            return client.chat.completions.create(
+            stream_obj = client.chat.completions.create(
                 model=model_name,
                 messages=messages,
                 tools=tools,
                 temperature=config.temperature,
                 max_tokens=config.max_tokens,
+                stream=True,
             )
+            content_parts = []
+            tool_calls = []
+            for chunk in stream_obj:
+                if not chunk.choices:
+                    continue
+                delta = chunk.choices[0].delta
+                # 文本增量 → 实时推给前端
+                if delta and delta.content:
+                    content_parts.append(delta.content)
+                    emitted = True
+                    yield ("delta", delta.content)
+                # tool_calls 是分片累积的：每个 index 一个，name/arguments 逐片拼接
+                if delta and delta.tool_calls:
+                    for tc in delta.tool_calls:
+                        if tc.index is None:
+                            continue
+                        while len(tool_calls) <= tc.index:
+                            tool_calls.append(
+                                {
+                                    "id": "",
+                                    "type": "function",
+                                    "function": {"name": "", "arguments": ""},
+                                }
+                            )
+                        slot = tool_calls[tc.index]
+                        if tc.id:
+                            slot["id"] = tc.id
+                        if tc.function:
+                            if tc.function.name:
+                                slot["function"]["name"] += tc.function.name
+                            if tc.function.arguments:
+                                slot["function"]["arguments"] += tc.function.arguments
+            yield ("final", {"content": "".join(content_parts), "tool_calls": tool_calls or None})
+            return
         except Exception as e:
-            logger.warning("模型 %s 调用失败：%s，尝试降级...", model_name, e)
-    logger.error("所有模型（%s）均调用失败", " → ".join(models))
-    return None
+            if emitted:
+                # 已经给前端推过内容，无法回退重来
+                logger.error("模型 %s 流式中途失败：%s", model_name, e)
+                yield ("error", f"模型响应中断：{e}")
+                return
+            logger.warning("模型 %s 流式调用失败：%s，尝试降级...", model_name, e)
+    yield ("error", "所有模型都无法响应，请稍后再试。")
 
 
 def _blocked_sse(reason: str) -> StreamingResponse:
@@ -410,6 +457,10 @@ async function send() {
                     const d = JSON.parse(line.slice(6));
                     if (d.type === 'tool') {
                         addMsg('tool', '工具：' + d.tool + '\\n' + d.result, 'tool');
+                    } else if (d.type === 'delta') {
+                        // 流式增量：追加到当前回答气泡（打字机效果）
+                        finalDiv = finalDiv || addMsg('ai', '');
+                        finalDiv.textContent += d.content;
                     } else if (d.type === 'final') {
                         finalDiv = finalDiv || addMsg('ai', d.content);
                         finalDiv.textContent = d.content;
@@ -590,49 +641,53 @@ async def chat_endpoint(request: Request):
             logger.info("ReAct step %d/%d", step, max_steps)
 
             tools = get_all_schemas()
-            response = _call_llm_with_fallback(mem.get_messages(), tools)
-            if response is None:
-                # ERROR：主备模型全挂，这条请求彻底失败
+
+            # 流式调用 LLM：delta 事件实时推给前端（打字机），final 拿到完整消息
+            final_msg = None
+            async for kind, payload in _stream_llm(mem.get_messages(), tools):
+                if kind == "delta":
+                    yield "data: {}\n\n".format(json.dumps({"type": "delta", "content": payload}))
+                elif kind == "error":
+                    yield "data: {}\n\n".format(json.dumps({"type": "final", "content": payload}))
+                    yield "data: {}\n\n".format(json.dumps({"type": "done"}))
+                    return
+                elif kind == "final":
+                    final_msg = payload
+
+            if final_msg is None:
+                # 主备模型全挂
                 yield "data: {}\n\n".format(
                     json.dumps({"type": "final", "content": "所有模型都无法响应，请稍后再试。"})
                 )
                 yield "data: {}\n\n".format(json.dumps({"type": "done"}))
                 return
 
-            msg = response.choices[0].message
-
-            # 不需要工具 → 最终回答（先过输出护栏）
-            if not msg.tool_calls:
-                final_text = msg.content or ""
+            # 不需要工具 → 文本已通过 delta 流式展示，这里对完整文本做输出护栏校验
+            if not final_msg["tool_calls"]:
+                final_text = final_msg["content"] or ""
                 if config.guard_enabled:
                     output_check = OutputGuard.scan(final_text)
                     final_text = (
                         "[输出已被安全护栏拦截]" if output_check.blocked else output_check.sanitized
                     )
                 mem.add_assistant_message(final_text)
+                # 用护栏处理后的完整文本覆盖前端展示（PII 已脱敏 / 有害内容已拦截）
                 yield "data: {}\n\n".format(json.dumps({"type": "final", "content": final_text}))
                 yield "data: {}\n\n".format(json.dumps({"type": "done"}))
                 return
 
-            # 需要工具 → 写入记忆
-            tool_calls_list = [
-                {
-                    "id": tc.id,
-                    "type": "function",
-                    "function": {"name": tc.function.name, "arguments": tc.function.arguments},
-                }
-                for tc in msg.tool_calls
-            ]
-            mem.add_assistant_message(msg.content or "", tool_calls_list)
+            # 需要工具 → 写入记忆并逐个执行
+            tool_calls_list = final_msg["tool_calls"]
+            mem.add_assistant_message(final_msg["content"] or "", tool_calls_list)
 
             # 逐个执行工具
-            for tc in msg.tool_calls:
-                name = tc.function.name
+            for tc in tool_calls_list:
+                name = tc["function"]["name"]
                 try:
-                    args = json.loads(tc.function.arguments)
+                    args = json.loads(tc["function"]["arguments"])
                 except (json.JSONDecodeError, TypeError):
-                    logger.warning("工具 %s 参数解析失败：%s", name, tc.function.arguments)
-                    result = f"工具参数解析失败：{tc.function.arguments}"
+                    logger.warning("工具 %s 参数解析失败：%s", name, tc["function"]["arguments"])
+                    result = f"工具参数解析失败：{tc['function']['arguments']}"
                 else:
                     # 在独立线程里执行工具——事件循环线程里不能 asyncio.run()
                     result = await asyncio.to_thread(execute, name, **args)
@@ -647,7 +702,7 @@ async def chat_endpoint(request: Request):
                     )
                 )
 
-                mem.add_tool_result(tc.id, result)
+                mem.add_tool_result(tc["id"], result)
             # 循环继续——AI 看到工具结果后决定是否还需要更多工具
 
         yield "data: {}\n\n".format(

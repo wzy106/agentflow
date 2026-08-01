@@ -76,6 +76,20 @@ class TestToolsExecute:
         result = execute("nonexistent_tool", arg="value")
         assert "未知工具" in result
 
+    def test_execute_blocks_unauthorized_tool(self):
+        """执行层校验：allowed_tools 非空时，未授权工具被拦截"""
+        from tools import execute
+
+        result = execute("execute_code", allowed_tools=["calculate"], code="print(1)")
+        assert "未授权" in result
+
+    def test_execute_allows_authorized_tool(self):
+        """授权范围内的工具正常执行"""
+        from tools import execute
+
+        result = execute("calculate", allowed_tools=["calculate"], expression="2+2")
+        assert "4" in result
+
     def test_execute_search_docs_empty_kb(self):
         """知识库为空时 search_docs 返回提示"""
         from tools import execute

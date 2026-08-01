@@ -178,6 +178,59 @@ class TestChatGuard:
         assert "输入已被安全护栏拦截" in payload["content"]
 
 
+class TestChatStreaming:
+    """/chat 流式输出——mock LLM 客户端，验证 delta 事件打字机效果"""
+
+    def test_chat_emits_delta_events(self, client, monkeypatch):
+        import json
+        from types import SimpleNamespace
+
+        import server as server_mod
+
+        chunks = [
+            SimpleNamespace(
+                choices=[SimpleNamespace(delta=SimpleNamespace(content="你", tool_calls=None))]
+            ),
+            SimpleNamespace(
+                choices=[SimpleNamespace(delta=SimpleNamespace(content="好", tool_calls=None))]
+            ),
+            SimpleNamespace(
+                choices=[SimpleNamespace(delta=SimpleNamespace(content=None, tool_calls=None))]
+            ),
+        ]
+
+        class FakeCompletions:
+            def create(self, **kwargs):
+                assert kwargs.get("stream") is True
+                return iter(chunks)
+
+        class FakeChat:
+            completions = FakeCompletions()
+
+        class FakeClient:
+            chat = FakeChat()
+
+        monkeypatch.setattr(server_mod, "client", FakeClient())
+
+        response = client.post(
+            "/chat",
+            json={"message": "你好", "session_id": "stream-test"},
+            headers=client.auth_headers,
+        )
+        assert response.status_code == 200
+        events = [
+            json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")
+        ]
+        kinds = [e["type"] for e in events]
+        assert "delta" in kinds
+        assert "final" in kinds
+        assert "done" in kinds
+        # delta 累积的文本应等于最终内容
+        delta_text = "".join(e["content"] for e in events if e["type"] == "delta")
+        final_content = next(e["content"] for e in events if e["type"] == "final")
+        assert delta_text == final_content == "你好"
+
+
 class TestAuthMiddleware:
     """认证中间件"""
 
