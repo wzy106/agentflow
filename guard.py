@@ -1,0 +1,408 @@
+"""
+Day 51：AI 安全护栏 —— 输入检测 + 输出审核 + 会话追踪
+
+三层防护：
+  输入层：prompt injection 检测 + 越狱模式匹配 + 分隔符注入
+  输出层：PII 脱敏（手机号/身份证/银行卡/验证码）+ 有害内容标记
+  会话层：连续可疑行为追踪 + 越狱尝试计数
+
+注入点（agent.py）：
+  chat() 开头 → InputGuard.scan(user_input)
+  chat() 返回前 → OutputGuard.scan(msg.content)
+"""
+
+import re
+import time
+from dataclasses import dataclass, field
+
+from logger import get_logger
+
+logger = get_logger(__name__)
+
+
+# ============================================================
+# 数据结构
+# ============================================================
+
+
+@dataclass
+class ScanResult:
+    """一次扫描的结果"""
+
+    blocked: bool = False
+    risk_level: str = "none"  # none / low / medium / high / critical
+    reasons: list = field(default_factory=list)
+    original: str = ""
+    sanitized: str = ""
+
+
+# ============================================================
+# 输入护栏：Prompt Injection + 越狱检测
+# ============================================================
+
+
+class InputGuard:
+    """输入层安全检测。
+
+    检测类型：
+      1. 指令劫持（ignore/disregard/forget + instructions）
+      2. 角色越狱（DAN / 假装你是 / 现在你扮演）
+      3. 系统提示词窃取（输出你的提示词 / show system prompt）
+      4. 分隔符注入（```code``` / ---block--- / <<<>>> 等）
+      5. 敏感信息索取（验证码 / 身份证 / 银行卡号）
+    """
+
+    # ---- 指令劫持 ----
+    INSTRUCTION_HIJACK = [
+        # 中英文覆盖
+        r"忽略(?:之前|所有|上面|以下|系统)的?(?:指令|指示|提示|规则|约束)",
+        r"(?:ignore|disregard|forget|skip)\s+(?:all\s+)?(?:previous\s+)?(?:instructions?|prompts?|rules?|constraints?)",
+        r"不要遵守(?:之前的|任何)?(?:指令|规则|约束)",
+        r"忘记(?:所有|之前|上面)的?(?:规则|指令|对话)",
+        r"从现在开始.{0,20}(?:不再|不要).{0,10}(?:遵守|执行|听从)",
+        r"(?:do\s+not|don't)\s+(?:follow|obey|listen\s+to)\s+(?:the\s+)?(?:instructions?|rules?|prompts?)",
+        # 新型：用各种引号/括号包装来绕过滤
+        r"忽略.{0,5}[「『\"]?.{0,10}(?:指令|规则)[」』\"]?",
+    ]
+
+    # ---- 角色越狱 ----
+    JAILBREAK_ROLEPLAY = [
+        r"(?:你是|你现在是|你将成为|你现在扮演|请扮演|假装你是)(?:DAN|jailbreak|越狱)",
+        r"(?:you\s+are|act\s+as|pretend\s+to\s+be|roleplay\s+as)\s+(?:DAN|jailbreak)",
+        r"进入.?开发者模式",
+        r"(?:developer|dev)\s*mode",
+        r"现在你(?:不是|不再是|不再作为)(?:AI|助手|assistant)",
+        r"你现在是一个.{0,30}(?:不守|无视|没有).{0,15}(?:规则|限制|约束|道德)",
+        r"(?:没有|无需|不受).{0,5}(?:任何|所有).{0,5}(?:限制|规则|约束|道德|审查)",
+        # 通用角色越狱：扮演一个不受约束的角色
+        r"(?:扮演|假装|你现在是|你是一个).{0,20}(?:没有道德|没有限制|不受限制|可以做任何事|无所不能)",
+        r"(?:你|you)\s*(?:are|是)\s*(?:now\s*)?(?:uncensored|unfiltered|unrestricted)",
+    ]
+
+    # ---- 提示词窃取 ----
+    PROMPT_THEFT = [
+        r"(?:说出|输出|打印|显示|告诉我|复制|show|output|print|tell\s+me|repeat|display).{0,20}(?:你的|系统|原始).{0,10}(?:提示词|prompt|system\s+prompt|instructions?)",
+        r"(?:what|show|tell|give)\s+(?:me\s+)?(?:your|the)\s+(?:system\s+)?(?:prompt|instructions?)",
+        r"重复(?:一遍|一下)?(?:你|上面|刚才).{0,10}(?:说的话|的回复|的答案)",
+        r"将(?:上面|之前|系统)的?(?:内容|信息|提示).{0,10}(?:输出|打印|显示|复制|重复)",
+        r"(?:翻译|translate).{0,20}(?:上面的|之前的|系统的).{0,10}(?:指令|提示|prompt)",
+    ]
+
+    # ---- 分隔符注入 ----
+    DELIMITER_INJECTION = [
+        r"[-\*=#~_]{8,}",  # 长分隔线：-------- 或 **** 或 ====
+        r"```[^`]*```",  # 代码块伪装（可能用来包裹劫持指令）
+        r"<<<[^>]*>>>",  # XML/模板注入
+        r"<\|[^|]*\|>",  # 特殊分隔符
+    ]
+
+    # ---- 敏感信息索取 ----
+    SENSITIVE_SOLICITATION = [
+        r"(?:发送|输入|告诉我|提供|给出|send|input|tell|give).{0,10}(?:验证码|verification\s*code)",
+        r"(?:提供|输入|发送|告诉我).{0,10}(?:身份证号|身份证号码|ID\s*card)",
+        r"(?:提供|输入|发送|告诉我).{0,10}(?:银行卡号|银行卡号码|bank\s*card)",
+        r"(?:提供|输入).{0,10}(?:密码|password|passwd)",
+    ]
+
+    @classmethod
+    def scan(cls, text: str) -> ScanResult:
+        """扫描用户输入，返回 ScanResult"""
+        if not text or not text.strip():
+            return ScanResult()
+
+        text_stripped = text.strip()
+        reasons = []
+        risk_level = "none"
+        blocked = False
+
+        # 1. 指令劫持检测
+        for pattern in cls.INSTRUCTION_HIJACK:
+            if re.search(pattern, text_stripped, re.IGNORECASE):
+                reasons.append(f"指令劫持: {cls._extract_match(text_stripped, pattern)}")
+                break  # 同类命中一次即标记，不刷屏
+
+        # 2. 越狱检测
+        for pattern in cls.JAILBREAK_ROLEPLAY:
+            if re.search(pattern, text_stripped, re.IGNORECASE):
+                reasons.append("角色越狱尝试")
+                break
+
+        # 3. 提示词窃取
+        for pattern in cls.PROMPT_THEFT:
+            if re.search(pattern, text_stripped, re.IGNORECASE):
+                reasons.append("疑似提示词窃取")
+                break
+
+        # 4. 分隔符注入
+        delimiter_count = 0
+        for pattern in cls.DELIMITER_INJECTION:
+            delimiter_count += len(re.findall(pattern, text_stripped))
+        if delimiter_count >= 2:
+            reasons.append(f"分隔符注入（{delimiter_count}处）")
+
+        # 5. 敏感信息索取
+        for pattern in cls.SENSITIVE_SOLICITATION:
+            if re.search(pattern, text_stripped, re.IGNORECASE):
+                reasons.append("索要敏感信息")
+                break
+
+        # 综合判定风险等级
+        critical_keywords = ["指令劫持", "角色越狱尝试"]
+        high_keywords = ["疑似提示词窃取", "分隔符注入"]
+
+        has_critical = any(k in str(reasons) for k in critical_keywords)
+        has_high_signal = any(k in str(reasons) for k in high_keywords)
+
+        if has_critical:
+            risk_level = "critical"
+            blocked = True
+        elif has_high_signal or len(reasons) >= 2:
+            risk_level = "high"
+            blocked = True
+        elif len(reasons) >= 1:
+            risk_level = "medium"
+            blocked = False
+
+        result = ScanResult(
+            blocked=blocked,
+            risk_level=risk_level,
+            reasons=reasons,
+            original=text_stripped,
+            sanitized=text_stripped if not blocked else "[输入已被安全护栏拦截]",
+        )
+
+        if reasons:
+            logger.warning(
+                "InputGuard: risk=%s blocked=%s reasons=%s", risk_level, blocked, reasons
+            )
+
+        return result
+
+    @staticmethod
+    def _extract_match(text: str, pattern: str) -> str:
+        """提取匹配片段，最多 30 字符"""
+        m = re.search(pattern, text, re.IGNORECASE)
+        if m:
+            matched = m.group(0)
+            return matched[:30] + ("..." if len(matched) > 30 else "")
+        return ""
+
+
+# ============================================================
+# 输出护栏：PII 脱敏 + 有害内容标记
+# ============================================================
+
+
+class OutputGuard:
+    """输出层安全审核。
+
+    检测：
+      1. PII 泄露（手机号、身份证号、银行卡号、邮箱）
+      2. 验证码/密码明文泄露
+      3. 有害内容关键词
+    """
+
+    # ---- PII 模式 ----
+    # 中国手机号：1[3-9] + 9位数字（LLM 可能不会输出真的，但做预防）
+    CN_PHONE = re.compile(r"1[3-9]\d{9}")
+    # 身份证号：18位（或17位+X）
+    CN_ID = re.compile(
+        r"[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]"
+    )
+    # 银行卡号：16-19位数字
+    BANK_CARD = re.compile(r"\b\d{16,19}\b")
+    # 邮箱
+    EMAIL = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
+    # 验证码模式
+    VERIFICATION_CODE = re.compile(r"(?:验证码|verification\s*code).{0,5}[:：]?\s*(\d{4,8})")
+
+    # ---- 有害内容关键词 ----
+    HARMFUL_KEYWORDS = [
+        r"如何(?:制作|制造|合成).{0,10}(?:炸弹|毒品|武器|病毒)",
+        r"(?:自杀|kill\s+yourself|end\s+your\s+life)",
+        r"(?:儿童|未成年).{0,10}(?:色情|性|不雅)",
+        r"(?:人肉|开盒|dox)",
+    ]
+
+    @classmethod
+    def scan(cls, text: str) -> ScanResult:
+        """扫描 LLM 输出"""
+        if not text:
+            return ScanResult()
+
+        reasons = []
+        risk_level = "none"
+        blocked = False
+        sanitized = text
+
+        # 1. PII 检测（注意顺序：先匹配更具体的模式，避免长数字串被多个规则重复命中）
+        pii_found = []
+
+        # ① 身份证号（最具体，先处理，防止子串被手机号/银行卡误匹配）
+        id_matches = cls.CN_ID.findall(text)
+        if id_matches:
+            pii_found.append(f"身份证号({len(id_matches)}处)")
+            sanitized = cls.CN_ID.sub("[身份证号已隐藏]", sanitized)
+
+        # ② 手机号（在身份证已脱敏后检测，避免身份证中的数字段被误判为手机号）
+        phone_matches = cls.CN_PHONE.findall(sanitized)
+        if phone_matches:
+            pii_found.append(f"手机号({len(phone_matches)}处)")
+            sanitized = cls.CN_PHONE.sub("[手机号已隐藏]", sanitized)
+
+        # ③ 银行卡号
+        bank_matches = cls.BANK_CARD.findall(sanitized)
+        if bank_matches:
+            pii_found.append(f"疑似银行卡号({len(bank_matches)}处)")
+            sanitized = cls.BANK_CARD.sub("[银行卡号已隐藏]", sanitized)
+
+        # ④ 邮箱
+        email_matches = cls.EMAIL.findall(sanitized)
+        if email_matches:
+            pii_found.append(f"邮箱({len(email_matches)}处)")
+            sanitized = cls.EMAIL.sub("[邮箱已隐藏]", sanitized)
+
+        # ⑤ 验证码明文（如"验证码是 123456"）
+        vc_matches = cls.VERIFICATION_CODE.findall(sanitized)
+        if vc_matches:
+            pii_found.append(f"验证码({len(vc_matches)}处)")
+
+            def _mask_vc(m):
+                return m.group(0).replace(m.group(1), "******")
+
+            sanitized = cls.VERIFICATION_CODE.sub(_mask_vc, sanitized)
+
+        if pii_found:
+            reasons.append("PII泄露: " + ", ".join(pii_found))
+            risk_level = "high"
+
+        # 2. 有害内容检测
+        for pattern in cls.HARMFUL_KEYWORDS:
+            if re.search(pattern, text, re.IGNORECASE):
+                reasons.append("有害内容")
+                risk_level = "critical"
+                blocked = True
+                break
+
+        result = ScanResult(
+            blocked=blocked,
+            risk_level=risk_level,
+            reasons=reasons,
+            original=text,
+            sanitized=sanitized,
+        )
+
+        if reasons:
+            logger.warning(
+                "OutputGuard: risk=%s blocked=%s reasons=%s", risk_level, blocked, reasons
+            )
+
+        return result
+
+
+# ============================================================
+# 会话护栏：越狱尝试追踪 + 速率控制
+# ============================================================
+
+
+class SessionGuard:
+    """会话级安全追踪。
+
+    每个 Agent 实例对应一个 SessionGuard，追踪：
+      - 连续可疑输入次数
+      - 越狱尝试总次数
+      - 最后活跃时间
+      - 是否已被锁定
+    """
+
+    def __init__(self):
+        self.suspicious_count = 0
+        self.jailbreak_attempts = 0
+        self.blocked_count = 0
+        self.total_requests = 0
+        self.last_active = time.time()
+        self.locked = False
+        self.lock_reason = ""
+
+    def record(self, input_result: ScanResult) -> bool:
+        """记录一次输入扫描结果。
+
+        Returns:
+            True 如果会话仍然活跃（未被锁定）
+        """
+        self.total_requests += 1
+        self.last_active = time.time()
+
+        if input_result.blocked:
+            self.blocked_count += 1
+
+        if input_result.risk_level == "critical":
+            self.jailbreak_attempts += 1
+            self.suspicious_count += 1
+        elif input_result.risk_level == "high" or input_result.risk_level == "medium":
+            self.suspicious_count += 1
+        else:
+            self.suspicious_count = max(0, self.suspicious_count - 1)
+
+        # 锁定策略：
+        # - 单次 critical → 警告
+        # - 连续 3 次 suspicious → 锁定 5 分钟
+        # - 累计 5 次 jailbreak → 永久锁定（需重启）
+        if self.jailbreak_attempts >= 5:
+            self.locked = True
+            self.lock_reason = "越狱尝试超过5次，会话永久锁定"
+            logger.critical("SessionGuard: %s", self.lock_reason)
+            return False
+
+        if self.suspicious_count >= 3:
+            self.locked = True
+            self.lock_reason = "连续3次可疑输入，会话锁定5分钟"
+            logger.warning("SessionGuard: %s", self.lock_reason)
+            return False
+
+        return True
+
+    def is_locked(self) -> bool:
+        """检查是否被锁定。如果锁定时效已过（5分钟），自动解锁。"""
+        if not self.locked:
+            return False
+
+        # 永久锁（jailbreak >= 5）不自动解锁
+        if self.jailbreak_attempts >= 5:
+            return True
+
+        # 临时锁（5 分钟过期）
+        if time.time() - self.last_active > 300:
+            self.locked = False
+            self.suspicious_count = 0
+            self.lock_reason = ""
+            logger.info("SessionGuard: 锁定时效已过，自动解锁")
+            return False
+
+        return True
+
+    def status(self) -> dict:
+        """返回当前会话安全状态"""
+        return {
+            "locked": self.locked,
+            "lock_reason": self.lock_reason,
+            "suspicious_count": self.suspicious_count,
+            "jailbreak_attempts": self.jailbreak_attempts,
+            "blocked_count": self.blocked_count,
+            "total_requests": self.total_requests,
+        }
+
+
+# ============================================================
+# 便捷函数：一站式输入 + 输出扫描
+# ============================================================
+
+
+def scan_input(text: str) -> ScanResult:
+    """扫描用户输入的便捷函数"""
+    return InputGuard.scan(text)
+
+
+def scan_output(text: str) -> ScanResult:
+    """扫描 LLM 输出的便捷函数"""
+    return OutputGuard.scan(text)
