@@ -5,35 +5,90 @@ Day 6：Web 服务 —— 把 Agent 变成网页（已更新 Q&A 21 条）
 前端（HTML）是装修，后端（/chat 接口 + SSE）是你的专业范围。
 """
 
+import asyncio
 import json
-import os
+import time
 
-from dotenv import load_dotenv
+# time.perf_counter() → 高精度计时，log_middleware 里算每个请求的耗时
 from fastapi import FastAPI, Request
+
 # FastAPI              → Python 的 Web 框架，创建网页服务
 # Request              → 请求对象，前端发来的所有数据
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
-from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse
 # HTMLResponse          → 返回网页
 # StreamingResponse      → 返回持续推送的数据流（SSE）
 # JSONResponse           → 返回 JSON 格式响应（如 401 认证失败）
-
 from openai import OpenAI
 
-from tools import execute, get_all_schemas
-from memory import ConversationMemory
-from rag import rag
 from config import config
+from fraud_pipeline import check_listing
+from guard import InputGuard, OutputGuard
+from logger import get_logger
+from memory import ConversationMemory
+from orchestrator import Orchestrator
+from rag import rag
+from tools import execute, get_all_schemas
 
-load_dotenv()
+logger = get_logger(__name__)
+# __name__ = "server"（或 "__main__"，直接运行时）→ 挂在 agent 树下
 
 client = OpenAI(
     api_key=config.api_key,
     base_url=config.base_url,
 )
 
-# 全局记忆——server.py 也需要日记本！
-memory = ConversationMemory(system_prompt=config.system_prompt)
+
+# ====== 会话记忆（按 session_id 隔离） ======
+# 之前是单个全局 memory——所有用户的聊天都写进同一本日记，
+# 用户 A 的上下文会串到用户 B，多个并发 SSE 还会同时写坏同一个列表。
+# 改成"会话 → 独立记忆"的字典，并带 LRU 淘汰防止无限膨胀。
+_sessions = {}  # session_id -> (ConversationMemory, last_active_ts)
+_MAX_SESSIONS = 100
+
+
+def get_session_memory(session_id: str = "") -> ConversationMemory:
+    """按会话返回独立的对话记忆——不同用户/会话互不串号。"""
+    sid = session_id or "default"
+    entry = _sessions.get(sid)
+    if entry is None:
+        if len(_sessions) >= _MAX_SESSIONS:
+            # 淘汰最久未访问的会话
+            oldest = min(_sessions, key=lambda k: _sessions[k][1])
+            del _sessions[oldest]
+        _sessions[sid] = (ConversationMemory(system_prompt=config.system_prompt), time.time())
+        return _sessions[sid][0]
+    _sessions[sid] = (entry[0], time.time())  # 刷新最近活跃时间
+    return entry[0]
+
+
+def _call_llm_with_fallback(messages, tools=None):
+    """调 LLM——主模型失败自动降级到备用模型（和 agent.py 口径一致）"""
+    models = [config.primary_model, config.backup_model]
+    for model_name in models:
+        try:
+            return client.chat.completions.create(
+                model=model_name,
+                messages=messages,
+                tools=tools,
+                temperature=config.temperature,
+                max_tokens=config.max_tokens,
+            )
+        except Exception as e:
+            logger.warning("模型 %s 调用失败：%s，尝试降级...", model_name, e)
+    logger.error("所有模型（%s）均调用失败", " → ".join(models))
+    return None
+
+
+def _blocked_sse(reason: str) -> StreamingResponse:
+    """安全护栏拦截输入时，推一条 SSE 让前端正常收尾（而非断流）"""
+
+    async def gen():
+        yield "data: {}\n\n".format(json.dumps({"type": "final", "content": reason}))
+        yield "data: {}\n\n".format(json.dumps({"type": "done"}))
+
+    return StreamingResponse(gen(), media_type="text/event-stream")
+
 
 app = FastAPI(title="AgentFlow")
 # FastAPI() 创建 Web 应用——"开一家店"
@@ -44,8 +99,8 @@ app = FastAPI(title="AgentFlow")
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
     """检查 API Key——除了首页，其他接口都要带 Authorization 头"""
-    # 首页放行——不然登录框都不给人看
-    if request.url.path == "/":
+    # 首页 + API 文档放行
+    if request.url.path in ("/", "/docs", "/openapi.json"):
         return await call_next(request)
     # 没配密钥 → 跳过检查（开发环境友好）
     if not config.api_auth_key:
@@ -54,13 +109,42 @@ async def auth_middleware(request: Request, call_next):
     auth = request.headers.get("Authorization", "")
     expected = f"Bearer {config.api_auth_key}"
     if auth != expected:
+        # WARNING：有人带错密钥来敲门——正常用户偶尔敲错没事，
+        # 短时间大量 401 就是有人在暴力试探，日志留档才能发现
+        client_host = request.client.host if request.client else "unknown"
+        logger.warning("认证失败：%s 访问 %s（401）", client_host, request.url.path)
         return JSONResponse(
             {"ok": False, "error": "无效的 API Key"},
             status_code=401,
         )
     return await call_next(request)
+
+
 # call_next(request) = 把请求交给下一个处理者——路由函数（chat_endpoint 等）
 # 如果返回 JSONResponse 就不继续往下走了，直接返回给浏览器。
+
+
+# ====== Day 25：请求日志中间件 ======
+# 为什么写在 auth_middleware 的【下面】却先执行？
+#   Starlette 的中间件是"洋葱模型"：后注册的包在最外层。
+#   请求进来：log_middleware（外）→ auth_middleware（内）→ 路由函数
+#   响应出去：路由函数 → auth_middleware → log_middleware
+#   所以 log_middleware 必须后注册（代码在下面）——
+#   这样连 auth 拒绝的 401 响应也会被它记录，一个请求都不漏。
+@app.middleware("http")
+async def log_middleware(request: Request, call_next):
+    """记录每个 HTTP 请求：方法、路径、状态码、耗时"""
+    start = time.perf_counter()
+    response = await call_next(request)
+    elapsed = (time.perf_counter() - start) * 1000
+    logger.info(
+        "%s %s → %d（%.1fms）", request.method, request.url.path, response.status_code, elapsed
+    )
+    return response
+
+
+# 注意：/chat 是 SSE 流式响应——这里的耗时是"响应头返回"的时间（首包时间），
+# 不是整条流推完的时间。流式接口的完整耗时要看 ReAct 循环里的日志。
 
 
 # ====== 首页（前端内容——后端面试不需要深究） ======
@@ -136,6 +220,40 @@ async def home():
         border-radius: 6px; padding: 10px 24px; cursor: pointer; font-size: 14px;
     }
     #login-error { color: #e0557a; font-size: 12px; margin-top: 8px; display: none; }
+    /* ====== Day 42：防骗检查面板样式 ====== */
+    #mode-bar { display: flex; gap: 4px; padding: 8px 16px 0; background: #16213e; }
+    #mode-bar button {
+        background: #1a1a2e; color: #a0a0c0; border: 1px solid #0f3460;
+        padding: 6px 16px; border-radius: 6px 6px 0 0; cursor: pointer;
+        font-size: 13px; border-bottom: none;
+    }
+    #mode-bar button.active { background: #1a1a2e; color: #e0a458; border-color: #533483; }
+    .page { display: none; flex: 1; flex-direction: column; overflow: hidden; }
+    .page.active { display: flex; }
+    #fraud-page { padding: 16px; gap: 12px; }
+    #fraud-page textarea {
+        width: 100%; height: 120px; background: #1a1a2e;
+        border: 1px solid #0f3460; border-radius: 8px; padding: 12px;
+        color: #eee; font-size: 14px; resize: vertical; outline: none;
+        font-family: system-ui, sans-serif;
+    }
+    #fraud-page textarea:focus { border-color: #533483; }
+    #fraud-actions { display: flex; gap: 8px; align-items: center; }
+    #fraud-actions button {
+        background: #533483; color: #fff; border: none;
+        border-radius: 6px; padding: 10px 24px; cursor: pointer; font-size: 14px;
+    }
+    #fraud-actions button:disabled { opacity: 0.5; cursor: not-allowed; }
+    #fraud-result {
+        flex: 1; overflow-y: auto; background: #1a1a2e;
+        border: 1px solid #0f3460; border-radius: 8px; padding: 14px;
+        font-size: 13px; line-height: 1.6; white-space: pre-wrap; word-break: break-word;
+        min-height: 100px;
+    }
+    #fraud-result .phase {
+        color: #e0a458; font-weight: 600; margin-top: 8px;
+    }
+    #fraud-result .fraud-line { margin: 2px 0; }
 </style>
 <!-- 以上 <style> 是 CSS——控制颜色和布局。后端面试不问。 -->
 </head>
@@ -151,33 +269,56 @@ async def home():
     </div>
 </div>
 <header>AgentFlow — 我的 AI 助手</header>
-<div id="chat">
-    <div class="msg ai">你好！我能计算、搜索、执行代码。试试问我问题吧！</div>
+<div id="mode-bar">
+    <button id="tab-chat" class="active" onclick="switchMode('chat')">对话</button>
+    <button id="tab-fraud" onclick="switchMode('fraud')">防骗检查</button>
 </div>
-<div id="input-area">
-    <input id="userInput" placeholder="输入消息，按 Enter 发送..." autofocus>
-    <button id="sendBtn">发送</button>
+
+<!-- ====== 对话页面 ====== -->
+<div id="chat-page" class="page active">
+    <div id="chat">
+        <div class="msg ai">你好！我能计算、搜索、执行代码。试试问我问题吧！</div>
+    </div>
+    <div id="input-area">
+        <input id="userInput" placeholder="输入消息，按 Enter 发送..." autofocus>
+        <button id="sendBtn">发送</button>
+    </div>
+</div>
+
+<!-- ====== Day 42：防骗检查页面 ====== -->
+<div id="fraud-page" class="page">
+    <textarea id="fraudInput" placeholder="粘贴二手交易信息，例如：
+iPhone 14 128GB 9成新，电池92%，箱说齐全，
+走闲鱼交易，价格3800元。"></textarea>
+    <div id="fraud-actions">
+        <button id="fraudBtn" onclick="checkFraud()">开始检查</button>
+        <span id="fraudStatus" style="color:#a0a0c0;font-size:12px;"></span>
+    </div>
+    <div id="fraud-result">等待输入二手信息...</div>
 </div>
 <script>
-// 以下 <script> 是 JavaScript——前端逻辑。后端面试不问。
-// 只需要知道：用户点发送 → JS 往 /chat 发 POST 请求 → 用 EventSource 接收 SSE 流
 // ====== Day 21：认证逻辑 ======
 let apiKey = sessionStorage.getItem('apiKey') || '';
+
+// 会话 ID：服务端按它隔离对话记忆（不同用户/浏览器互不串号）
+// crypto.randomUUID 只在安全上下文可用（localhost / HTTPS），否则用回退方案
+let sessionId = sessionStorage.getItem('sessionId') || (
+    (crypto.randomUUID && crypto.randomUUID()) ||
+    's-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10)
+);
+sessionStorage.setItem('sessionId', sessionId);
+
 const loginOverlay = document.getElementById('login-overlay');
 const loginKey = document.getElementById('loginKey');
 const loginBtn = document.getElementById('loginBtn');
 const loginError = document.getElementById('login-error');
-const mainUI = document.querySelectorAll('header, #chat, #input-area');
 
-// 没密钥 → 显示登录框；有密钥 → 隐藏登录框，显示聊天界面
+// 没密钥 → 显示登录框；有密钥 → 隐藏登录框
 function updateUI() {
     if (apiKey) {
         loginOverlay.style.display = 'none';
-        mainUI.forEach(el => el.style.display = '');
-        input.focus();
     } else {
         loginOverlay.style.display = 'flex';
-        mainUI.forEach(el => el.style.display = 'none');
         loginKey.focus();
     }
 }
@@ -193,10 +334,24 @@ loginKey.addEventListener('keydown', e => {
     if (e.key === 'Enter') loginBtn.click();
 });
 
-// 页面加载时初始化
 updateUI();
 if (apiKey) loginKey.value = apiKey;
 
+// ====== 模式切换 ======
+function switchMode(mode) {
+    document.querySelectorAll('#mode-bar button').forEach(b => b.classList.remove('active'));
+    document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
+    if (mode === 'chat') {
+        document.getElementById('tab-chat').classList.add('active');
+        document.getElementById('chat-page').classList.add('active');
+        document.getElementById('userInput').focus();
+    } else {
+        document.getElementById('tab-fraud').classList.add('active');
+        document.getElementById('fraud-page').classList.add('active');
+    }
+}
+
+// ====== 对话功能 ======
 const chatBox = document.getElementById('chat');
 const input = document.getElementById('userInput');
 const sendBtn = document.getElementById('sendBtn');
@@ -226,9 +381,8 @@ async function send() {
                 'Content-Type': 'application/json',
                 'Authorization': 'Bearer ' + apiKey,
             },
-            body: JSON.stringify({ message: text }),
+            body: JSON.stringify({ message: text, session_id: sessionId }),
         });
-        // 401 → API Key 无效，踢回登录框
         if (res.status === 401) {
             sessionStorage.removeItem('apiKey');
             apiKey = '';
@@ -276,6 +430,103 @@ input.addEventListener('keydown', e => {
     if (e.key === 'Enter') send();
 });
 sendBtn.addEventListener('click', send);
+
+// ====== Day 42：防骗检查 ======
+const fraudInput = document.getElementById('fraudInput');
+const fraudBtn = document.getElementById('fraudBtn');
+const fraudResult = document.getElementById('fraud-result');
+const fraudStatus = document.getElementById('fraudStatus');
+let checking = false;
+
+async function checkFraud() {
+    const text = fraudInput.value.trim();
+    if (!text || checking) return;
+
+    checking = true;
+    fraudBtn.disabled = true;
+    fraudStatus.textContent = '正在分析中...';
+    fraudResult.innerHTML =
+        '<span class="phase">[1/3] search Agent 正在搜索商品市场行情...</span>';
+
+    try {
+        const res = await fetch('/fraud/check', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': 'Bearer ' + apiKey,
+            },
+            body: JSON.stringify({ message: text }),
+        });
+        if (res.status === 401) {
+            sessionStorage.removeItem('apiKey');
+            apiKey = '';
+            updateUI();
+            checking = false;
+            fraudBtn.disabled = false;
+            fraudStatus.textContent = '';
+            return;
+        }
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = '';
+
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buf += decoder.decode(value, { stream: true });
+            const lines = buf.split('\\n');
+            buf = lines.pop() || '';
+
+            for (const line of lines) {
+                if (!line.startsWith('data: ')) continue;
+                try {
+                    const d = JSON.parse(line.slice(6));
+                    if (d.type === 'final') {
+                        // 分段展示。用 textContent + createElement 而不是 innerHTML——
+                        // LLM 输出不可信，直接插 HTML 会引入 XSS（模型可被诱导输出 <script>）。
+                        fraudResult.textContent = '';
+                        for (const line of d.content.split('\\n')) {
+                            const m = line.match(/^【(search|analyze|audit)】/);
+                            const div = document.createElement('div');
+                            if (m) {
+                                const label = {search: '搜索 Agent', analyze: '分析 Agent', audit: '审计 Agent'}[m[1]];
+                                div.className = 'phase';
+                                div.textContent = '[' + label + ']';
+                                fraudResult.appendChild(div);
+                                const rest = line.slice(m[0].length);
+                                if (rest) {
+                                    const sub = document.createElement('div');
+                                    sub.className = 'fraud-line';
+                                    sub.textContent = rest;
+                                    fraudResult.appendChild(sub);
+                                }
+                            } else {
+                                div.className = 'fraud-line';
+                                div.textContent = line;
+                                fraudResult.appendChild(div);
+                            }
+                        }
+                        fraudStatus.textContent = '分析完成';
+                    } else if (d.type === 'done') {
+                        fraudStatus.textContent = '分析完成';
+                    } else if (d.type === 'error') {
+                        fraudResult.textContent = '错误：' + d.content;
+                        fraudStatus.textContent = '分析失败';
+                    }
+                } catch(e) {}
+            }
+        }
+    } catch(e) {
+        fraudResult.textContent = '错误：无法连接服务器';
+        fraudStatus.textContent = '';
+    }
+    checking = false;
+    fraudBtn.disabled = false;
+}
+
+fraudInput.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && e.ctrlKey) checkFraud();
+});
 </script>
 </body>
 </html>
@@ -287,26 +538,30 @@ sendBtn.addEventListener('click', send);
 # @app.post("/chat") = 装饰器：浏览器 POST /chat 时执行这个函数
 # 用户点发送 → 前端 fetch('/chat', {body: ...}) → 这个函数被调用
 async def chat_endpoint(request: Request):
-# ^^^^^                      ^^^^^^^^^^^^^^^^
-# async def = 异步函数        FastAPI 的请求对象（前端发的所有数据都在里面）
+    # ^^^^^                      ^^^^^^^^^^^^^^^^
+    # async def = 异步函数        FastAPI 的请求对象（前端发的所有数据都在里面）
     """接收用户消息，调用 Agent 处理，用 SSE 流式推送结果"""
 
     # ====== 解析请求 ======
     body = await request.json()
-    # request.json() 把 HTTP 请求体中的 JSON 字符串转成 Python 字典
-    # await = 等网络数据读完（不阻塞其他请求）
-    # 前端发来的是：{"message": "35°C等于多少°F"}
-
     user_input = body.get("message", "")
-    # .get(key, default) = 安全取值
-    # key 存在 → 返回对应值
-    # key 不存在 → 返回默认值 ""（不报错）
-    # 对比：body["message"] 如果 key 不存在 → KeyError → 程序崩溃
+    session_id = body.get("session_id", "")
+
+    # ---- 输入护栏：拦截 prompt 注入 / 越狱 ----
+    if config.guard_enabled:
+        input_check = InputGuard.scan(user_input)
+        if input_check.blocked:
+            logger.warning("输入被护栏拦截：risk=%s", input_check.risk_level)
+            return _blocked_sse(f"[输入已被安全护栏拦截] 风险等级: {input_check.risk_level}")
+
+    logger.info("收到聊天请求：%.50s", user_input)
+    # %.50s = 只取前 50 个字符——日志要摘要不要全文，
+    # 用户贴一篇 5000 字的文章进来，日志不能跟着膨胀 5000 字
 
     # ====== 异步生成器（核心引擎） ======
     async def stream():
-    # 函数里定义函数 → 闭包。内层 stream() 能访问外层 user_input。
-    # stream() 是一个异步生成器——用 yield 一条一条推送数据，而不是一次性返回。
+        # 函数里定义函数 → 闭包。内层 stream() 能访问外层 user_input。
+        # stream() 是一个异步生成器——用 yield 一条一条推送数据，而不是一次性返回。
 
         # ====== 推送 1：开始信号 ======
         yield "data: {}\n\n".format(json.dumps({"type": "start"}))
@@ -322,8 +577,9 @@ async def chat_endpoint(request: Request):
         # .format() 而不是 f-string 的原因：
         #   JSON 里也是 {}，f-string 会混淆。.format() 只有一个占位符 {}。
 
-        # ====== 把用户消息写入记忆 ======
-        memory.add_user_message(user_input)
+        # ====== 按会话取独立记忆（不同用户互不串号） ======
+        mem = get_session_memory(session_id)
+        mem.add_user_message(user_input)
 
         # ====== 完整版 ReAct 循环（和 agent.py 一致） ======
         max_steps = config.max_steps
@@ -331,54 +587,72 @@ async def chat_endpoint(request: Request):
 
         while step < max_steps:
             step += 1
+            logger.info("ReAct step %d/%d", step, max_steps)
 
             tools = get_all_schemas()
-            try:
-                response = client.chat.completions.create(
-                    model=config.primary_model,
-                    messages=memory.get_messages(),
-                    tools=tools,
-                    temperature=config.temperature,
-                    max_tokens=config.max_tokens,
+            response = _call_llm_with_fallback(mem.get_messages(), tools)
+            if response is None:
+                # ERROR：主备模型全挂，这条请求彻底失败
+                yield "data: {}\n\n".format(
+                    json.dumps({"type": "final", "content": "所有模型都无法响应，请稍后再试。"})
                 )
-            except Exception as e:
-                yield "data: {}\n\n".format(json.dumps({"type": "final", "content": f"模型调用失败：{e}"}))
                 yield "data: {}\n\n".format(json.dumps({"type": "done"}))
                 return
 
             msg = response.choices[0].message
 
-            # 不需要工具 → 最终回答
+            # 不需要工具 → 最终回答（先过输出护栏）
             if not msg.tool_calls:
-                memory.add_assistant_message(msg.content)
-                yield "data: {}\n\n".format(json.dumps({"type": "final", "content": msg.content}))
+                final_text = msg.content or ""
+                if config.guard_enabled:
+                    output_check = OutputGuard.scan(final_text)
+                    final_text = (
+                        "[输出已被安全护栏拦截]" if output_check.blocked else output_check.sanitized
+                    )
+                mem.add_assistant_message(final_text)
+                yield "data: {}\n\n".format(json.dumps({"type": "final", "content": final_text}))
                 yield "data: {}\n\n".format(json.dumps({"type": "done"}))
                 return
 
             # 需要工具 → 写入记忆
             tool_calls_list = [
-                {"id": tc.id, "type": "function",
-                 "function": {"name": tc.function.name, "arguments": tc.function.arguments}}
+                {
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {"name": tc.function.name, "arguments": tc.function.arguments},
+                }
                 for tc in msg.tool_calls
             ]
-            memory.add_assistant_message(msg.content or "", tool_calls_list)
+            mem.add_assistant_message(msg.content or "", tool_calls_list)
 
             # 逐个执行工具
             for tc in msg.tool_calls:
                 name = tc.function.name
-                args = json.loads(tc.function.arguments)
-                result = execute(name, **args)
+                try:
+                    args = json.loads(tc.function.arguments)
+                except (json.JSONDecodeError, TypeError):
+                    logger.warning("工具 %s 参数解析失败：%s", name, tc.function.arguments)
+                    result = f"工具参数解析失败：{tc.function.arguments}"
+                else:
+                    # 在独立线程里执行工具——事件循环线程里不能 asyncio.run()
+                    result = await asyncio.to_thread(execute, name, **args)
 
-                yield "data: {}\n\n".format(json.dumps({
-                    "type": "tool",
-                    "tool": name,
-                    "result": result,
-                }))
+                yield "data: {}\n\n".format(
+                    json.dumps(
+                        {
+                            "type": "tool",
+                            "tool": name,
+                            "result": result,
+                        }
+                    )
+                )
 
-                memory.add_tool_result(tc.id, result)
+                mem.add_tool_result(tc.id, result)
             # 循环继续——AI 看到工具结果后决定是否还需要更多工具
 
-        yield "data: {}\n\n".format(json.dumps({"type": "final", "content": "达到最大步数，暂时无法完成。"}))
+        yield "data: {}\n\n".format(
+            json.dumps({"type": "final", "content": "达到最大步数，暂时无法完成。"})
+        )
         yield "data: {}\n\n".format(json.dumps({"type": "done"}))
 
     # ====== 返回 SSE 流 ======
@@ -387,6 +661,65 @@ async def chat_endpoint(request: Request):
     # stream()           = 调用异步生成器（注意括号！调用后返回生成器对象）
     # media_type=        = 告诉浏览器：这不是普通 HTML，是 SSE 事件流
     #                      浏览器按 data: 前缀和 \n\n 分隔符解析每条消息
+
+
+# ====== Day 36：多 Agent 协作接口 ======
+@app.post("/orchestrate")
+async def orchestrate_endpoint(request: Request):
+    """多 Agent 协作入口——调度器拆任务 + 并行分派 + 汇总"""
+    body = await request.json()
+    user_input = body.get("message", "")
+
+    if not user_input.strip():
+        return JSONResponse({"ok": False, "error": "消息为空"}, status_code=400)
+
+    # 输入护栏：多 Agent 路径同样拦截注入
+    if config.guard_enabled:
+        input_check = InputGuard.scan(user_input)
+        if input_check.blocked:
+            return _blocked_sse(f"[输入已被安全护栏拦截] 风险等级: {input_check.risk_level}")
+
+    async def stream():
+        orch = Orchestrator()
+        try:
+            result = await orch.run(user_input)
+            yield "data: {}\n\n".format(json.dumps({"type": "final", "content": result}))
+        except Exception as e:
+            logger.error("Orchestrator 异常：%s", e)
+            yield "data: {}\n\n".format(json.dumps({"type": "error", "content": f"调度失败：{e}"}))
+        yield "data: {}\n\n".format(json.dumps({"type": "done"}))
+
+    return StreamingResponse(stream(), media_type="text/event-stream")
+
+
+# ====== Day 41：二手交易风险评估 ======
+@app.post("/fraud/check")
+async def fraud_check_endpoint(request: Request):
+    """二手交易信息风险评估——search + analyze + audit 三 Agent 并行"""
+    body = await request.json()
+    user_input = body.get("message", "")
+
+    if not user_input.strip():
+        return JSONResponse({"ok": False, "error": "信息为空"}, status_code=400)
+
+    # 输入护栏：防骗流水线同样拦截注入
+    if config.guard_enabled:
+        input_check = InputGuard.scan(user_input)
+        if input_check.blocked:
+            return _blocked_sse(f"[输入已被安全护栏拦截] 风险等级: {input_check.risk_level}")
+
+    async def stream():
+        try:
+            result = await check_listing(user_input)
+            yield "data: {}\n\n".format(json.dumps({"type": "final", "content": result}))
+        except Exception as e:
+            logger.error("防骗流水线异常：%s", e)
+            yield "data: {}\n\n".format(
+                json.dumps({"type": "error", "content": f"风险评估失败：{e}"})
+            )
+        yield "data: {}\n\n".format(json.dumps({"type": "done"}))
+
+    return StreamingResponse(stream(), media_type="text/event-stream")
 
 
 # ====== RAG 文档上传 ======
@@ -417,17 +750,35 @@ async def rag_search(q: str = ""):
 # ====== 启动服务器 ======
 if __name__ == "__main__":
     import uvicorn
+
     # uvicorn = ASGI 服务器（跑 FastAPI 的程序）
 
-    uvicorn.run(app, host=config.host, port=config.port)
-    #           ^^^   ^^^^^          ^^^^
-    #           FastAPI 应用  0.0.0.0 = 监听所有网络接口
+    logger.info(
+        "AgentFlow 启动：http://%s:%d（日志级别 %s，日志目录 %s）",
+        config.host,
+        config.port,
+        config.log_level,
+        config.log_dir,
+    )
+
+    if not config.api_auth_key:
+        logger.warning(
+            "未配置 API_AUTH_KEY——服务无鉴权对外开放，且含 execute_code（任意代码执行）。"
+            "请仅在本地/可信环境运行，公网部署务必先设置 API_AUTH_KEY！"
+        )
+
+    uvicorn.run(app, host=config.host, port=config.port, access_log=False)
+    #           ^^^   ^^^^^          ^^^^              ^^^^^^^^^^^^^^^^
+    #           FastAPI 应用  0.0.0.0 = 监听所有网络接口  关掉 uvicorn 自带的请求日志
     #                          本机 + 局域网内其他设备都能访问
     #                          127.0.0.1 = 只有本机能访问
     #
-    #           8000 = 服务的门牌号（端口）
+    #           9000 = 服务的门牌号（端口）
     #           一台电脑跑多个服务，端口号区分它们
-    #           你的 Agent = 8000 号房
+    #
+    # access_log=False：uvicorn 默认每个请求打一行（uvicorn.access logger），
+    # 我们的 log_middleware 也打一行且信息更全（带耗时）——
+    # 两边都开 = 每个请求两行重复日志，所以关掉 uvicorn 那份。
 
 
 # ====== Q&A 问答笔记 ======
@@ -449,6 +800,15 @@ if __name__ == "__main__":
 # A4: return → 一次性返回，函数结束。
 #     yield  → 返回一条，函数暂停，下次从上一行继续推下一条。
 #     SSE 流式推送靠 yield 实现——"边生成边推，不等到全完"
+#
+# Q26: 为什么 server.py 不再自己调 load_dotenv()？
+# A26: config.py 被 import 时已经调过 load_dotenv()——它是项目中第一个被导入的模块。
+#      重复调用虽然不报错（幂等），但冗余。server.py 和 agent.py 都已移除。
+#
+# Q27: 认证中间件为什么放行 /docs 和 /openapi.json？
+# A27: /docs 是 FastAPI 自动生成的 API 文档页（Swagger UI），/openapi.json 是它的数据源。
+#      不加白名单的话，打开 /docs 也会被要求登录——不方便调试。
+#      只放行 GET /docs 无安全风险——它只是文档，不能操作数据。
 #
 # Q5: SSE 消息格式为什么是 "data: JSON\n\n"？
 # A5: data: 是 SSE 协议的前缀，浏览器 EventSource 识别。
@@ -552,3 +912,23 @@ if __name__ == "__main__":
 # A25: 不是。"ok" 和 "error" 都是你自己起的键名——你和前端之间的约定。
 #      换成 {"success": false, "msg": "空的"} 也能跑，只要前端也跟着改。
 #      但 ok/error 是业界常见写法——大家一看就懂。
+#
+# Q26: Day 25 的中间件"洋葱模型"是什么？（面试常考）
+# A26: Starlette（FastAPI 底层）把多个中间件像洋葱一样一层包一层：
+#      【后注册的在最外层】。请求从外往里穿，响应从里往外穿。
+#      本项目：log_middleware 后注册（代码在下面）→ 在最外层 →
+#      请求最先经过它、响应最后经过它——所以它能测出完整耗时，
+#      连 auth_middleware 拒绝的 401 也会被记录。
+#      如果反过来（log 先注册在内层），auth 拒绝的请求根本到不了 log——漏记。
+#
+# Q27: 为什么 /chat 的耗时日志只有几十 ms，但 AI 明明"想"了 10 秒？
+# A27: /chat 返回的是 StreamingResponse——call_next() 在【响应头就绪】时就返回了，
+#      流的内容（ReAct 循环）是之后才边生成边推的。
+#      所以 log_middleware 记的是"首包时间"，不是全流时长。
+#      想看完整耗时：看 ReAct step 日志的时间戳跨度。
+#
+# Q28: access_log=False 关掉了什么？为什么关？
+# A28: uvicorn 内部有个叫 uvicorn.access 的 logger，默认每个请求打一行
+#      （'127.0.0.1 - "POST /chat" 200'）。我们的 log_middleware 也打一行
+#      且多了耗时字段——两边都开每个请求就有两行重复日志。关掉 uvicorn 的，
+#      留自己的。uvicorn.error（启动/关闭信息）不受影响，保留。

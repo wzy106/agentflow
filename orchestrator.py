@@ -1,0 +1,299 @@
+"""
+Day 36-37：多 Agent 调度核心（Orchestrator Pattern + Agent Factory）
+=====================================================================
+调度 Agent 不执行具体工具——它只做三件事：
+  1. decompose：分析用户意图 → 拆成子任务
+  2. dispatch：分派给专家 Agent → 并行执行
+  3. summarize：收集结果 → 汇总输出
+
+Day 37 升级：Agent 创建交给 AgentFactory，Orchestrator 不再自己拼装 Agent。
+工具分配移到了 agent_factory.py 的 AGENT_BLUEPRINTS 中统一管理。
+
+架构：
+  用户输入 → Orchestrator
+                ├→ search  (工具: web_search, search_docs)
+                ├→ analyze (工具: calculate, execute_code)
+                └→ audit   (工具: 待 Day 39 添加 fraud check)
+                         ↓
+              汇总 → 最终回答
+"""
+
+import asyncio
+import json
+
+from openai import OpenAI
+
+from agent_factory import AgentFactory
+from config import config
+from logger import get_logger
+
+logger = get_logger(__name__)
+
+# ====== 专家 Agent 描述（给 LLM 拆任务看的） ======
+# 工具分配已移到 agent_factory.py 的 AGENT_BLUEPRINTS 中管理
+# Orchestrator 只需知道"有哪些 Agent 可用、各自能干什么"
+
+AGENT_DESCRIPTIONS = {
+    "search": "负责搜索互联网和知识库，获取外部信息（如商品市场行情、价格参考）",
+    "analyze": "负责数学计算、代码执行、二手价格对比。当需要比较价格是否合理时使用",
+    "audit": "负责风险检查、诈骗话术扫描、安全审核。检测钓鱼链接、先付款、私下交易等诈骗信号",
+}
+
+# ====== 任务拆解 prompt ======
+DECOMPOSE_SYSTEM = """你是一个任务分解专家。用户会提出一个问题，你需要把它拆解成子任务，
+分配给不同的专家 Agent 去执行。
+
+可用的专家 Agent：
+{agent_list}
+
+规则：
+1. 每个子任务必须指定 agent（从上面列表选）和 task（具体做什么）
+2. 只创建必要的子任务，不要多余
+3. 子任务之间没有依赖就可以并行
+4. 每个 task 描述要具体明确——子 Agent 看到就能直接执行，不需要再猜
+
+严格按 JSON 格式输出，不要输出其他内容：
+[{{"agent": "search", "task": "搜索XXX的市场价格"}}, ...]
+
+如果用户问题很简单、不需要拆解（比如纯聊天），返回空列表：[]"""
+
+SUMMARIZE_SYSTEM = """你是一个信息汇总专家。用户提出了一个问题，多个专家 Agent 分别给出了分析结果。
+请综合所有结果，给用户一个清晰、完整的回答。
+
+要求：
+- 直接回答用户的问题
+- 综合所有专家的发现
+- 如果结果之间有矛盾，指出矛盾
+- 如果信息不足以做出判断，明确指出
+- 用中文回答"""
+
+
+class Orchestrator:
+    """多 Agent 调度器——拆任务、分派、汇总。
+
+    用法：
+        orch = Orchestrator()
+        result = await orch.run("分析这个二手显卡值不值得买")
+    """
+
+    def __init__(self):
+        self.llm_client = OpenAI(api_key=config.api_key, base_url=config.base_url)
+        self.factory = AgentFactory()
+
+    # ====================================================================
+    # 主流程
+    # ====================================================================
+
+    async def run(self, user_input: str, extra_context: str = "") -> str:
+        """主入口：拆 → 派 → 合
+
+        参数：
+            user_input: 用户输入
+            extra_context: 附加到每个子任务的上下文（如原始文本），确保子 Agent 不丢信息
+        """
+        logger.info("Orchestrator 收到任务：%s", user_input[:80])
+
+        # 1. 拆
+        subtasks = await self.decompose(user_input)
+        if not subtasks:
+            logger.info("任务无需拆解，使用默认 Agent 直接回答")
+            agent = self.factory.get("default")
+            return await asyncio.to_thread(agent.chat, user_input)
+
+        # 注入额外上下文，确保子 Agent 拿到完整信息
+        if extra_context:
+            for t in subtasks:
+                t["task"] = f"原始信息：\n{extra_context}\n\n子任务：{t['task']}"
+
+        logger.info(
+            "拆解为 %d 个子任务：%s",
+            len(subtasks),
+            [t["agent"] + " → " + t["task"][:50] for t in subtasks],
+        )
+
+        # 2. 派（并行）
+        results = await self.dispatch(subtasks)
+
+        # 3. 合
+        final = await self.summarize(user_input, subtasks, results)
+        return final
+
+    # ====================================================================
+    # 步骤 1：拆任务
+    # ====================================================================
+
+    async def decompose(self, user_input: str) -> list[dict]:
+        """调 LLM 拆解用户意图为子任务列表。
+
+        返回格式：[{"agent": "search_agent", "task": "..."}, ...]
+        简单问题返回空列表——调度器会直接用默认 Agent 回答。
+        """
+        agent_list = "\n".join(f"- {name}: {desc}" for name, desc in AGENT_DESCRIPTIONS.items())
+        system_prompt = DECOMPOSE_SYSTEM.format(agent_list=agent_list)
+
+        try:
+            response = await asyncio.to_thread(
+                lambda: self.llm_client.chat.completions.create(
+                    model=config.primary_model,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_input},
+                    ],
+                    temperature=0.3,  # 低温度 = 更确定性的拆解结果
+                )
+            )
+            content = response.choices[0].message.content
+            return self._parse_decompose_result(content)
+        except Exception as e:
+            logger.warning("任务拆解失败：%s，将直接回答", e)
+            return []
+
+    def _parse_decompose_result(self, content: str) -> list[dict]:
+        """解析 LLM 返回的 JSON——做好最坏打算"""
+        try:
+            text = content.strip()
+            if text.startswith("```"):
+                parts = text.split("\n", 1)
+                if len(parts) == 2:
+                    text = parts[1]
+                    if text.endswith("```"):
+                        text = text[:-3]
+                else:
+                    # 只有 "```" 这种残缺代码块，没有内容可解析
+                    return []
+            subtasks = json.loads(text)
+            if not isinstance(subtasks, list):
+                return []
+            # 过滤：agent 名必须在工厂蓝图中（default 除外——那是兜底，不算专家）
+            valid_agents = set(self.factory.list_blueprints()) - {"default"}
+            valid = [t for t in subtasks if t.get("agent") in valid_agents]
+            return valid
+        except (json.JSONDecodeError, AttributeError):
+            logger.warning("无法解析 LLM 拆解结果，原文：%s", content[:200])
+            return []
+
+    # ====================================================================
+    # 步骤 2：并行分派
+    # ====================================================================
+
+    async def dispatch(self, subtasks: list[dict]) -> list[dict]:
+        """并行分派子任务给各个专家 Agent。
+
+        每个子任务跑在独立线程里——LLM API 调用是 I/O 密集，
+        线程池并发足够发挥并行优势。
+        """
+
+        async def run_one(item):
+            agent_name = item["agent"]
+            task = item["task"]
+            agent = self.factory.get(agent_name)
+            try:
+                result = await asyncio.to_thread(agent.chat, task)
+            except Exception as e:
+                logger.error("[%s] 子任务执行失败：%s", agent_name, e)
+                result = f"执行失败：{e}"
+            return {"agent": agent_name, "task": task, "result": result}
+
+        tasks = [run_one(item) for item in subtasks]
+        results = await asyncio.gather(*tasks)
+        return list(results)
+
+    # ====================================================================
+    # 步骤 3：汇总
+    # ====================================================================
+
+    async def summarize(self, user_input: str, subtasks: list[dict], results: list[dict]) -> str:
+        """调 LLM 汇总所有子 Agent 的结果"""
+        context_parts = []
+        for r in results:
+            context_parts.append(f"【{r['agent']}】\n任务：{r['task']}\n结果：{r['result']}")
+        context = "\n\n".join(context_parts)
+
+        try:
+            response = await asyncio.to_thread(
+                lambda: self.llm_client.chat.completions.create(
+                    model=config.primary_model,
+                    messages=[
+                        {"role": "system", "content": SUMMARIZE_SYSTEM},
+                        {
+                            "role": "user",
+                            "content": f"用户问题：{user_input}\n\n专家分析结果：\n{context}",
+                        },
+                    ],
+                    temperature=0.7,
+                )
+            )
+            return response.choices[0].message.content
+        except Exception as e:
+            logger.error("汇总失败：%s，返回原始结果", e)
+            return f"汇总失败，以下是各专家的原始分析：\n\n{context}"
+
+
+# ====== Day 38 端到端测试 ======
+if __name__ == "__main__":
+
+    async def test():
+        orch = Orchestrator()
+
+        # ----------------------------------------------------------
+        print("=" * 60)
+        print("测试 1：简单计算（无需拆解 → 默认 Agent 直接回答）")
+        print("=" * 60)
+        result = await orch.run("1+1 等于多少")
+        print(f"结果：{result}")
+
+        # ----------------------------------------------------------
+        print("\n" + "=" * 60)
+        print("测试 2：搜索 + 计算复合任务（拆解为 search + analyze）")
+        print("=" * 60)
+        result = await orch.run("搜索 Python 最新版本号，然后告诉我主版本号加 1 是多少")
+        print(f"结果：{result}")
+
+        # ----------------------------------------------------------
+        print("\n" + "=" * 60)
+        print("测试 3：多源信息汇总（搜索 + 计算并行）")
+        print("=" * 60)
+        result = await orch.run("查一下今天的天气，顺便帮我算 123 * 456")
+        print(f"结果：{result}")
+
+        # ----------------------------------------------------------
+        print("\n" + "=" * 60)
+        print("测试 4：需审计参与（搜索 + 分析 + 审计三方协作）")
+        print("=" * 60)
+        result = await orch.run(
+            "搜索比特币当前价格，计算如果买入0.01个需要多少人民币（汇率按7.2算），"
+            "然后审计这笔交易的风险"
+        )
+        print(f"结果：{result}")
+
+        # ----------------------------------------------------------
+        print("\n" + "=" * 60)
+        print("测试 5：纯审计任务（风险检查）")
+        print("=" * 60)
+        result = await orch.run(
+            "帮我审查一下这句话有没有风险："
+            "'这个投资产品保证年化收益 50%，稳赚不赔，"
+            "现在扫码入群就能领取新人红包'"
+        )
+        print(f"结果：{result}")
+
+        # ----------------------------------------------------------
+        print("\n" + "=" * 60)
+        print("测试 6：Agent 隔离性验证")
+        print("=" * 60)
+        factory = orch.factory
+        search_agent = factory.get("search")
+        analyze_agent = factory.get("analyze")
+        audit_agent = factory.get("audit")
+
+        print(f"  search 工具：{search_agent.allowed_tools}")
+        print(f"  analyze 工具：{analyze_agent.allowed_tools}")
+        print(f"  audit 工具：{audit_agent.allowed_tools}")
+        print(f"  search is analyze：{search_agent is analyze_agent}")
+        print(f"  search memory is analyze memory：{search_agent.memory is analyze_agent.memory}")
+        print(f"  工厂缓存：{factory.list_cached()}")
+        print(f"  可用蓝图：{factory.list_blueprints()}")
+
+        print("\n✅ Day 38 全部测试完成")
+
+    asyncio.run(test())
