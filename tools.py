@@ -8,10 +8,23 @@ Day 4-5：工具注册表（插件式工具系统）
 运行时：get_all_schemas() 把说明书给 AI → AI 说调哪个 → execute() 查字典执行
 """
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+
 from calculator import safe_calc
-from web_search import web_search
 from code_exec import execute_code
+from fraud_rules import check_fraud_risk
+from logger import get_logger
+from price_compare import compare_price
 from rag import rag
+from web_search import web_search
+
+logger = get_logger(__name__)
+
+# 线程池：用于在"已有运行中事件循环"的场景下跑协程工具。
+# 见 _run_coroutine() 的说明。
+_executor = ThreadPoolExecutor(max_workers=4)
+# __name__ = "tools" → logger 名字 "agent.tools"——日志里一眼看出是工具层打的
 
 
 # ====== 全局变量 ======
@@ -36,10 +49,11 @@ _schemas = []
 
 # ====== 核心函数 ======
 
+
 def register(name, description, parameters, func):
-#          ^^^^   ^^^^^^^^^^^   ^^^^^^^^^^   ^^^^
-#          工具名   工具描述      参数定义      执行函数
-#          给AI看   给AI看        给AI看       给程序用
+    #          ^^^^   ^^^^^^^^^^^   ^^^^^^^^^^   ^^^^
+    #          工具名   工具描述      参数定义      执行函数
+    #          给AI看   给AI看        给AI看       给程序用
     """注册一个工具：同时更新 _tools 和 _schemas"""
 
     # ====== 操作 1：存函数 → 给程序用的 ======
@@ -50,63 +64,96 @@ def register(name, description, parameters, func):
     # 之后 execute("calculate") → _tools["calculate"] → safe_calc 函数
 
     # ====== 操作 2：存说明书 → 给 AI 用的 ======
-    _schemas.append({
-        # append = 往列表末尾加一个元素（这里加一个字典）
-
-        "type": "function",
-        # 固定写法，告诉 AI "这是一个函数类型的工具"
-
-        "function": {
-            "name": name,
-            # 工具名，AI 按这个名字调用：tool_calls → name = "calculate"
-
-            "description": description,
-            # 工具描述，AI 读它判断"该不该用这个工具"
-            # 描述写得好不好 → 直接影响 AI 判断准不准
-
-            "parameters": {
-                "type": "object",
-                # 固定写法，告诉 AI "参数是一个对象（字典）"
-
-                "properties": parameters,
-                # 参数定义：{"expression": {"type": "string", "description": "算式"}}
-                # 这是 register() 调用者传进来的
-
-                "required": list(parameters.keys()),
-                # parameters.keys() → dict_keys(["expression"])  ← 不像列表
-                # list(...)         → ["expression"]              ← 真正的列表
-                # JSON 序列化需要真正的列表，dict_keys 不能直接转 JSON
+    _schemas.append(
+        {
+            # append = 往列表末尾加一个元素（这里加一个字典）
+            "type": "function",
+            # 固定写法，告诉 AI "这是一个函数类型的工具"
+            "function": {
+                "name": name,
+                # 工具名，AI 按这个名字调用：tool_calls → name = "calculate"
+                "description": description,
+                # 工具描述，AI 读它判断"该不该用这个工具"
+                # 描述写得好不好 → 直接影响 AI 判断准不准
+                "parameters": {
+                    "type": "object",
+                    # 固定写法，告诉 AI "参数是一个对象（字典）"
+                    "properties": parameters,
+                    # 参数定义：{"expression": {"type": "string", "description": "算式"}}
+                    # 这是 register() 调用者传进来的
+                    "required": list(parameters.keys()),
+                    # parameters.keys() → dict_keys(["expression"])  ← 不像列表
+                    # list(...)         → ["expression"]              ← 真正的列表
+                    # JSON 序列化需要真正的列表，dict_keys 不能直接转 JSON
+                },
             },
         }
-    })
+    )
+
+
+def _run_coroutine(coro):
+    """运行协程工具，兼容两种调用环境：
+
+    - 没有运行中的事件循环（普通线程 / 主线程）→ asyncio.run() 直接跑
+    - 有运行中的事件循环（如 FastAPI 的 SSE 流）→ asyncio.run() 会抛
+      "cannot be called from a running event loop"。此时改用线程池，
+      在独立线程里执行——线程里没有事件循环，asyncio.run() 正常工作。
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    return _executor.submit(asyncio.run, coro).result()
 
 
 def execute(name, **kwargs):
     """按名字执行工具——失败自动重试 3 次（Day 19 升级）"""
     func = _tools.get(name)
     if func is None:
+        logger.error("未知工具：%s", name)
         return f"错误：未知工具 '{name}'"
 
     max_retries = 3
 
+    # DEBUG 级别：入参细节平时不用看，排障时开 LOG_LEVEL=DEBUG 才输出
+    logger.debug("执行工具 %s，参数：%s", name, kwargs)
+
     for attempt in range(1, max_retries + 1):
         try:
             result = func(**kwargs)
-            import asyncio
             if asyncio.iscoroutine(result):
-                result = asyncio.run(result)
+                result = _run_coroutine(result)
+            logger.debug("工具 %s 执行成功", name)
             return result
         except Exception as e:
             if attempt < max_retries:
-                print(f"工具 {name} 第 {attempt} 次失败：{e}，重试中...")
+                # WARNING：失败了但还有重试机会——系统在自救
+                logger.warning("工具 %s 第 %d 次失败：%s，重试中...", name, attempt, e)
             else:
+                # ERROR：3 次全失败，这个工具调用彻底没救了
+                logger.error("工具 %s 重试 %d 次后仍失败：%s", name, max_retries, e)
                 return f"工具 {name} 执行失败（重试 {max_retries} 次）：{e}"
 
 
 def get_all_schemas():
     """获取所有工具的说明书（传给 LLM）"""
     return _schemas
-    # agent.py 调用这行 → 拿到三本说明书 → 作为 tools 参数传给 DeepSeek
+
+
+def get_schemas_for(allowed_tools=None):
+    """获取指定工具的说明书——None 或空列表表示获取全部。
+
+    Day 36 新增：多 Agent 架构中，每个 Agent 只拿自己需要的工具说明书。
+    搜索 Agent 不需要看到计算器——减少 LLM 的选择困难，提高准确率。
+
+    参数：
+        allowed_tools: 工具名列表如 ["web_search", "search_docs"]，或 None 表示全部
+    返回：
+        过滤后的说明书列表
+    """
+    if not allowed_tools:
+        return _schemas
+    return [s for s in _schemas if s["function"]["name"] in allowed_tools]
 
 
 # ====== 注册所有工具 ======
@@ -117,10 +164,12 @@ def get_all_schemas():
 #                             在 register() 函数内部自动补上
 
 register(
-    "calculate",                                                    # ① 工具名
-    "计算数学表达式，支持 + - * / sqrt sin cos log 等",               # ② 描述（AI 判断）
-    {"expression": {"type": "string", "description": "如 '35*9/5+32'"}},  # ③ 参数定义（AI 生成参数）
-    safe_calc,                                                      # ④ 执行函数（不加括号！）
+    "calculate",  # ① 工具名
+    "计算数学表达式，支持 + - * / sqrt sin cos log 等",  # ② 描述（AI 判断）
+    {
+        "expression": {"type": "string", "description": "如 '35*9/5+32'"}
+    },  # ③ 参数定义（AI 生成参数）
+    safe_calc,  # ④ 执行函数（不加括号！）
 )
 
 register(
@@ -140,6 +189,7 @@ register(
 
 # ====== Day 16 新增：RAG 文档搜索工具 ======
 
+
 def search_docs(query: str) -> str:
     """从用户上传的知识库中搜索相关文档内容"""
     results = rag.retrieve(query)
@@ -147,11 +197,37 @@ def search_docs(query: str) -> str:
         return "知识库中没有找到相关内容"
     return "\n\n".join(results)
 
+
 register(
     "search_docs",
     "从用户上传的知识库中搜索相关文档内容。用户问到特定项目、产品、公司相关问题时使用",
     {"query": {"type": "string", "description": "搜索关键词"}},
     search_docs,
+)
+
+# ====== Day 40 新增：二手比价工具 ======
+
+register(
+    "compare_price",
+    "对比二手商品价格与市场均价。用户提供商品描述和卖家报价，"
+    "工具从知识库检索同类商品市场价，计算偏离幅度，超过30%自动预警。"
+    "适用于二手交易、闲置物品估价等场景。",
+    {
+        "item": {"type": "string", "description": "商品描述，如 'iPhone 14 128GB 二手 9成新'"},
+        "price": {"type": "number", "description": "卖家报价（元），如 2500"},
+    },
+    compare_price,
+)
+
+# ====== Day 39 新增：欺诈检测工具 ======
+
+register(
+    "check_fraud_risk",
+    "检测文本中的诈骗和风险信号。对二手交易信息、广告文案、聊天记录等进行安全检查，"
+    "返回风险评估报告（命中规则、风险等级、综合判断）。"
+    "audit Agent 拿到报告后结合上下文做最终判断。",
+    {"text": {"type": "string", "description": "要检查的文本内容"}},
+    check_fraud_risk,
 )
 
 
