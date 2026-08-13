@@ -264,8 +264,17 @@ Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。
 - 从"崩溃隔离"升级为"权限隔离"——恶意代码无法外传数据
 
 ### 多 Provider 评测
-- `eval_compare.py`：同一套 110 条用例分别跑本地 Ollama 和云端 DeepSeek，产出对比表
+- `eval_compare.py`：同一套用例分别跑本地 Ollama 和云端 DeepSeek，产出对比表
 - Agent 支持注入 client + model——模型后端零改动，证明框架对 LLM 解耦
+
+实测（quick 集，每类 5 条，`python eval_compare.py --quick`）：
+
+| Provider | 模型 | 工具准确率 | 关键词命中 | 平均耗时 |
+|----------|------|:--:|:--:|:--:|
+| 本地 Ollama | qwen2.5:7b | 100% | 51.3% | 4.16s |
+| 云端 DeepSeek | deepseek-chat | 100% | 74.4% | 3.68s |
+
+工具准确率双 100% → Agent 框架对 LLM 后端完全解耦；云端模型关键词命中高 23 个百分点、耗时更短。
 
 ### CI（GitHub Actions）
 - `.github/workflows/ci.yml`：push / PR 自动跑 ruff + black + pytest（排除 @slow）
