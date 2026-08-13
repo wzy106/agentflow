@@ -33,10 +33,13 @@ class TestDBStorage:
 
     @needs_mysql
     def test_save_and_load_roundtrip(self):
+        import uuid
+
         from db import init_db, load_messages, save_message
 
         init_db()
-        sid = "test-session-roundtrip"
+        # 每次用唯一 session_id：固定 id 会让重复运行的数据累积，导致断言失效
+        sid = f"test-rt-{uuid.uuid4().hex}"
         save_message(sid, {"role": "user", "content": "你好"})
         save_message(
             sid,
@@ -68,11 +71,14 @@ class TestDBStorage:
     @needs_mysql
     def test_sessions_isolated(self):
         """不同会话的消息互不串号"""
+        import uuid
+
         from db import load_messages, save_message
 
-        save_message("sA", {"role": "user", "content": "A的机密"})
-        save_message("sB", {"role": "user", "content": "B的机密"})
-        msgs_a = load_messages("sA")
+        base = uuid.uuid4().hex
+        save_message(f"sa-{base}", {"role": "user", "content": "A的机密"})
+        save_message(f"sb-{base}", {"role": "user", "content": "B的机密"})
+        msgs_a = load_messages(f"sa-{base}")
         assert all(m["content"] == "A的机密" for m in msgs_a)
         assert all("B的机密" not in m["content"] for m in msgs_a)
 
