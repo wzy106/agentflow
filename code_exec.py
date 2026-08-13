@@ -3,6 +3,12 @@ Day 5：代码执行工具（子进程沙箱）
 ==================================
 在隔离的子进程里执行 AI 生成的 Python 代码。
 子进程崩溃/死循环都不影响主程序——这是和 eval() 最大的区别。
+
+⚠️ 安全说明：进程隔离 ≠ 权限隔离。这里只是让子进程崩溃不影响主进程，
+子进程仍以主进程同等权限运行——可以读文件、联网、调用系统命令。
+这不是安全沙箱，只能防"意外崩坏"，不能防"恶意代码"。
+生产环境如需对不可信代码做权限隔离，必须用容器（项目已有 Dockerfile）或
+seccomp / firejail 等内核级隔离方案。
 """
 
 import asyncio
@@ -15,6 +21,11 @@ import asyncio
 #
 # 课程归属：操作系统（并发/进程间通信）→ 大二下
 import sys
+
+# 输出截断上限：print 大量数据（如 print("x"*10**9)）会被截断，避免结果撑爆内存/刷屏。
+# 注意：communicate() 仍会一次性读入全部输出后才截断——真正的防 OOM 需要容器级
+# 资源限制，这里只是限制返回给 LLM 的内容大小，防止结果无限膨胀。
+_MAX_OUTPUT_CHARS = 20_000
 
 # sys = Python 自带的系统信息模块。
 # 本文件只用 sys.executable —— 当前 Python 解释器的完整路径。
@@ -95,6 +106,13 @@ async def execute_code(code: str, timeout: int = 10) -> str:
 
         err = stderr.decode("utf-8", errors="replace").strip()
         # 错误输出做相同处理
+
+        # ====== 输出截断 ======
+        # 防止 AI 写 print("x"*10**9) 这类海量输出把结果刷爆，限制返回内容长度
+        if len(out) > _MAX_OUTPUT_CHARS:
+            out = out[:_MAX_OUTPUT_CHARS] + f"\n...(输出过长，已截断，仅保留前 {_MAX_OUTPUT_CHARS} 字符)"
+        if len(err) > _MAX_OUTPUT_CHARS:
+            err = err[:_MAX_OUTPUT_CHARS] + f"\n...(错误输出过长，已截断，仅保留前 {_MAX_OUTPUT_CHARS} 字符)"
 
         # ====== 返回结果 ======
         if err:

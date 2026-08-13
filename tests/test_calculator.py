@@ -121,3 +121,21 @@ class TestSafeCalcSecurity:
         """常规幂运算不受影响"""
         result = safe_calc("10**100")
         assert "=" in result and "指数" not in result
+
+    def test_block_math_pow_attr(self):
+        """math.pow 大指数（Attribute 形式）必须被拦截"""
+        result = safe_calc("math.pow(2, 100000000)")
+        assert "错误" in result
+
+    def test_block_math_factorial_attr(self):
+        """math.factorial 大参数（Attribute 形式）必须被拦截"""
+        result = safe_calc("math.factorial(99999)")
+        assert "错误" in result
+
+    def test_reject_dangerous_catches_attribute_funcs(self):
+        """AST 预检查层：Attribute 形式的危险函数也要拦（防绕过），安全用法不受影响"""
+        from calculator import _reject_dangerous
+
+        assert _reject_dangerous("math.pow(2, 999999)") is not None
+        assert _reject_dangerous("math.factorial(99999)") is not None
+        assert _reject_dangerous("math.pow(2, 10)") is None

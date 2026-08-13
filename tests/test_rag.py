@@ -160,3 +160,57 @@ class TestVectorRAGClear:
         )
         assert clean_rag.index.ntotal == 1
         assert "第二次" in clean_rag.chunks[0]
+
+
+class TestVectorRAGPersistence:
+    """持久化：元数据用 JSON（替代 pickle），并兼容旧版 pickle 迁移"""
+
+    def test_save_writes_json_metadata(self, clean_rag):
+        import json
+        import os
+
+        from rag import rag
+
+        rag.ingest(
+            "AgentFlow 是福州大学学生开发的 AI Agent 框架，支持多种工具调用功能。", "测试"
+        )
+        meta_path = os.path.join(rag.data_dir, "meta.json")
+        assert os.path.exists(meta_path)
+        with open(meta_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+        assert "chunks" in meta and "sources" in meta
+        assert len(meta["chunks"]) == len(meta["sources"]) > 0
+
+    def test_no_pickle_written(self, clean_rag):
+        """新数据不再生成 meta.pkl（消除 pickle 反序列化 RCE 面）"""
+        import os
+
+        from rag import rag
+
+        rag.ingest(
+            "AgentFlow 支持计算搜索和代码执行三大核心功能模块供用户使用。", "测试"
+        )
+        assert not os.path.exists(os.path.join(rag.data_dir, "meta.pkl"))
+
+    def test_load_migrates_legacy_pickle(self, tmp_path):
+        """旧版 meta.pkl 存在时自动迁移为 meta.json（回归：不再依赖 pickle 加载）"""
+        import os
+        import pickle
+
+        from config import config
+        from rag import VectorRAG
+
+        # 1. 用真实实例写入一份旧格式数据（手工制造 meta.pkl + 已有 faiss.index）
+        old = VectorRAG(model_name=config.embedding_model, data_dir=str(tmp_path))
+        old.ingest("AgentFlow 是福州大学学生开发的 AI Agent 框架，支持多种工具调用。", "旧文档")
+        with open(os.path.join(str(tmp_path), "meta.pkl"), "wb") as f:
+            pickle.dump({"chunks": old.chunks, "sources": old.sources}, f)
+        os.remove(os.path.join(str(tmp_path), "meta.json"))
+
+        # 2. 新实例加载 → 应自动迁移成 JSON，并删除旧 pickle
+        fresh = VectorRAG(model_name=config.embedding_model, data_dir=str(tmp_path))
+        # 惰性加载：构造不触发生成，首次使用（这里手动触发）才 _load → 迁移
+        fresh._ensure_loaded()
+        assert fresh.chunks == old.chunks
+        assert os.path.exists(os.path.join(str(tmp_path), "meta.json"))
+        assert not os.path.exists(os.path.join(str(tmp_path), "meta.pkl"))

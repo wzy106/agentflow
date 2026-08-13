@@ -10,12 +10,15 @@ import os
 # 国内镜像必须在 import sentence_transformers 之前设置！
 os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
 
-import pickle
+import json
+import pickle  # 仅用于兼容迁移旧版 meta.pkl，新数据一律写 JSON
 import re
 
 import faiss
 import numpy as np
-from sentence_transformers import SentenceTransformer
+# 注意：sentence_transformers 不在顶部 import——它连带加载 torch，import 就要
+# 十几秒。延迟到 _load_embedding_model() 里再 import，让"import rag / 启动
+# server / pytest collection"不背这个包袱。（faiss/numpy 本身轻量，放顶部）
 
 from config import config
 from logger import get_logger
@@ -24,12 +27,14 @@ logger = get_logger(__name__)
 # __name__ = "rag" → logger 名字 "agent.rag"
 
 
-def _load_embedding_model(model_name: str) -> SentenceTransformer:
+def _load_embedding_model(model_name: str):
     """加载 embedding 模型。
 
     正常环境直接按 ID 下载/加载；国内网络 huggingface_hub 连不上 hub 时，
     若模型已在本地缓存，退回离线模式加载（避免每次启动联网校验失败）。
     """
+    from sentence_transformers import SentenceTransformer  # 延迟导入，避免拖累 import
+
     try:
         return SentenceTransformer(model_name)
     except Exception as e:
@@ -45,16 +50,13 @@ class VectorRAG:
     """向量语义检索——把文字变成数字，找最近的"""
 
     def __init__(self, model_name: str = "BAAI/bge-small-zh-v1.5", data_dir: str = "./data/rag"):
-        # 加载 embedding 模型（第一次从镜像下载，之后从本地加载）
-        logger.info("正在加载 embedding 模型：%s ...", model_name)
+        # 惰性加载：这里只存配置，模型等首次 ingest/retrieve/clear 时再加载。
+        # 否则 import rag 就触发下载/加载 512 维模型（几十秒），拖慢一切 import
+        # （如 pytest 的 collection 阶段）。加载见 _ensure_loaded()。
         self.model_name = model_name
-        self.model = _load_embedding_model(model_name)
-        self.dim = self.model.get_embedding_dimension()  # 512（bge-small-zh）
-
-        # FAISS 索引（向量搜索引擎）
-        self.index = faiss.IndexFlatL2(self.dim)
-        # IndexFlatL2 = 暴力 L2 距离搜索（精确但较慢）
-        # self.dim = 384 维
+        self.model = None
+        self.dim = 0
+        self.index = None  # IndexFlatL2 = 暴力 L2 距离搜索（精确但较慢）
 
         # 文档元数据
         self.chunks = []  # 文档块原文
@@ -64,11 +66,20 @@ class VectorRAG:
         self.data_dir = data_dir
         os.makedirs(data_dir, exist_ok=True)
 
+    def _ensure_loaded(self) -> None:
+        """首次需要时才加载 embedding 模型 + FAISS 索引 + 硬盘数据"""
+        if self.model is not None:
+            return
+        logger.info("正在加载 embedding 模型：%s ...", self.model_name)
+        self.model = _load_embedding_model(self.model_name)
+        self.dim = self.model.get_embedding_dimension()  # 512（bge-small-zh）
+        self.index = faiss.IndexFlatL2(self.dim)
         # 尝试从硬盘加载已有数据
         self._load()
 
     def ingest(self, text: str, source: str = "上传文件") -> int:
         """切块 → 向量化 → 存进 FAISS → 保存到硬盘"""
+        self._ensure_loaded()
         paragraphs = re.split(r"\n\s*\n", text.strip())
         new_chunks = []
 
@@ -110,6 +121,7 @@ class VectorRAG:
         1.1 是按 bge-small-zh 调过的经验值——同主题中文距离约 0.6~1.0，
         不相关主题通常 > 1.2。
         """
+        self._ensure_loaded()
         if self.index.ntotal == 0:
             return []
 
@@ -132,56 +144,82 @@ class VectorRAG:
         return results
 
     def _save(self) -> None:
-        """保存到硬盘——FAISS 索引 + 文档元数据"""
+        """保存到硬盘——FAISS 索引 + 文档元数据。
+
+        元数据用 JSON 而不是 pickle：pickle.load 反序列化不可信文件可执行任意代码
+        （RCE 面），而 chunks/sources 只是纯字符串列表，JSON 完全够用且安全。
+        """
         idx_path = os.path.join(self.data_dir, "faiss.index")
-        meta_path = os.path.join(self.data_dir, "meta.pkl")
+        meta_path = os.path.join(self.data_dir, "meta.json")
 
         faiss.write_index(self.index, idx_path)
-        with open(meta_path, "wb") as f:
-            pickle.dump({"chunks": self.chunks, "sources": self.sources}, f)
+        with open(meta_path, "w", encoding="utf-8") as f:
+            json.dump({"chunks": self.chunks, "sources": self.sources}, f, ensure_ascii=False)
         logger.debug("RAG 索引已保存到 %s", self.data_dir)
 
     def _load(self) -> None:
         """从硬盘加载——如果有的话"""
         idx_path = os.path.join(self.data_dir, "faiss.index")
-        meta_path = os.path.join(self.data_dir, "meta.pkl")
+        meta_path = os.path.join(self.data_dir, "meta.json")
 
-        if os.path.exists(idx_path) and os.path.exists(meta_path):
-            self.index = faiss.read_index(idx_path)
-            if self.index.d != self.dim:
-                # 模型维度变了（如 384 维 all-MiniLM → 512 维 bge）——旧索引不兼容
-                logger.warning(
-                    "旧索引维度 %d 与当前模型维度 %d 不符，重建索引",
-                    self.index.d,
-                    self.dim,
-                )
-                self.index = faiss.IndexFlatL2(self.dim)
+        if not os.path.exists(idx_path):
+            return
+
+        self.index = faiss.read_index(idx_path)
+        if self.index.d != self.dim:
+            # 模型维度变了（如 384 维 all-MiniLM → 512 维 bge）——旧索引不兼容
+            logger.warning(
+                "旧索引维度 %d 与当前模型维度 %d 不符，重建索引",
+                self.index.d,
+                self.dim,
+            )
+            self.index = faiss.IndexFlatL2(self.dim)
+            self.chunks = []
+            self.sources = []
+            return
+
+        if os.path.exists(meta_path):
+            with open(meta_path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            self.chunks = meta["chunks"]
+            self.sources = meta["sources"]
+        else:
+            # 兼容旧版 meta.pkl：仅做一次性迁移到 JSON，之后不再读写 pickle
+            legacy = os.path.join(self.data_dir, "meta.pkl")
+            if os.path.exists(legacy):
+                logger.warning("检测到旧版 meta.pkl，正在迁移为 meta.json ...")
+                with open(legacy, "rb") as f:
+                    meta = pickle.load(f)
+                self.chunks = meta["chunks"]
+                self.sources = meta["sources"]
+                self._save()
+                os.remove(legacy)
+            else:
+                logger.warning("存在 faiss.index 但缺少 meta 文件，忽略元数据")
                 self.chunks = []
                 self.sources = []
                 return
-            with open(meta_path, "rb") as f:
-                meta = pickle.load(f)
-                self.chunks = meta["chunks"]
-                self.sources = meta["sources"]
-            logger.info("从硬盘加载了 %d 个文档块", len(self.chunks))
+        logger.info("从硬盘加载了 %d 个文档块", len(self.chunks))
 
     def clear(self) -> None:
         """清空全部——内存 + 硬盘"""
+        self._ensure_loaded()
         self.chunks = []
         self.sources = []
         self.index = faiss.IndexFlatL2(self.dim)
 
         idx_path = os.path.join(self.data_dir, "faiss.index")
-        meta_path = os.path.join(self.data_dir, "meta.pkl")
+        for meta_path in (os.path.join(self.data_dir, "meta.json"), os.path.join(self.data_dir, "meta.pkl")):
+            if os.path.exists(meta_path):
+                os.remove(meta_path)
         if os.path.exists(idx_path):
             os.remove(idx_path)
-        if os.path.exists(meta_path):
-            os.remove(meta_path)
 
 
 # 全局实例
 rag = VectorRAG(model_name=config.embedding_model, data_dir=config.rag_data_dir)
-# 模块加载时创建一次。tools.py 里 from rag import rag 共用同一个实例。
+# import 时只创建轻量实例（不加载模型）。tools.py 里 from rag import rag 共用同一个实例。
+# 首次 ingest/retrieve/clear 时才真正加载 embedding 模型——见 _ensure_loaded()。
 
 
 # ====== Q&A 问答笔记（Day 17-18） ======

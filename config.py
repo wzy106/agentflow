@@ -26,9 +26,34 @@ Day 20：统一配置管理 —— 一处改，处处生效
   Docker / K8s / CI/CD 也遵循此约定，统一风格避免额外映射。
 """
 
+import logging
 import os
 
 from dotenv import load_dotenv
+
+# config.py 用标准库 logging 打警告（不用项目的 logger 模块——避免循环导入）
+_logger = logging.getLogger("config")
+
+
+def _get_int(key: str, default: str) -> int:
+    """读取整数环境变量，非法值回退默认并告警（MAX_STEPS=abc 不再导致 import 崩溃）"""
+    raw = os.getenv(key, default)
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        _logger.warning("环境变量 %s 不是合法整数（%r），已回退默认值 %s", key, raw, default)
+        return int(default)
+
+
+def _get_float(key: str, default: str) -> float:
+    """读取浮点环境变量，非法值回退默认并告警"""
+    raw = os.getenv(key, default)
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        _logger.warning("环境变量 %s 不是合法数字（%r），已回退默认值 %s", key, raw, default)
+        return float(default)
+
 
 # ========== 第 1 步：把 .env 文件内容加载到 os.environ ==========
 # load_dotenv() 内部做的事：
@@ -62,9 +87,11 @@ class Config:
     backup_model = os.getenv("BACKUP_MODEL", "deepseek-r1:7b")
 
     # ========== Agent 配置 ==========
-    max_steps = int(os.getenv("MAX_STEPS", "10"))
-    temperature = float(os.getenv("TEMPERATURE", "0.7"))
-    max_tokens = int(os.getenv("MAX_TOKENS", "4096"))
+    max_steps = _get_int("MAX_STEPS", "10")
+    temperature = _get_float("TEMPERATURE", "0.7")
+    max_tokens = _get_int("MAX_TOKENS", "4096")
+    # LLM 单次调用超时（秒）——模型卡死时不再永久挂起请求
+    llm_timeout = _get_int("LLM_TIMEOUT", "60")
 
     # ========== RAG 配置 ==========
     # 默认用中文 embedding 模型（BAAI/bge-small-zh-v1.5，512维）。
@@ -76,8 +103,10 @@ class Config:
     api_auth_key = os.getenv("API_AUTH_KEY", "")
 
     # ========== Server 配置 ==========
-    host = os.getenv("HOST", "0.0.0.0")
-    port = int(os.getenv("PORT", "9000"))
+    # 默认只监听本机（127.0.0.1）——配合默认无鉴权，避免服务裸奔到局域网/公网。
+    # 需要局域网/公网访问时显式设 HOST=0.0.0.0，并务必同时配置 API_AUTH_KEY。
+    host = os.getenv("HOST", "127.0.0.1")
+    port = _get_int("PORT", "9000")
 
     # ========== Log 配置（Day 25） ==========
     # log_level：日志级别门槛，低于它的日志直接丢弃。
@@ -88,10 +117,10 @@ class Config:
     log_dir = os.getenv("LOG_DIR", "./logs")
     # log_max_bytes：单个日志文件的最大字节数，超过就轮转（rotate）
     # 5242880 = 5 * 1024 * 1024 = 5MB
-    log_max_bytes = int(os.getenv("LOG_MAX_BYTES", "5242880"))
+    log_max_bytes = _get_int("LOG_MAX_BYTES", "5242880")
     # log_backup_count：轮转时保留几个旧文件（agent.log.1 ~ agent.log.3）
     # 超过数量最老的被删——防止日志无限占满硬盘
-    log_backup_count = int(os.getenv("LOG_BACKUP_COUNT", "3"))
+    log_backup_count = _get_int("LOG_BACKUP_COUNT", "3")
 
     # ========== System Prompt ==========
     system_prompt = os.getenv(

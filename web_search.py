@@ -1,9 +1,19 @@
 """
 Day 5：网络搜索工具
 ====================
-使用 DuckDuckGo 免费 API 搜索互联网，返回格式化的搜索结果。
-不需要 API Key，pip install duckduckgo-search 就能用。
+使用 Bing RSS 接口搜索互联网，返回格式化的搜索结果。
+不需要 API Key，只用 Python 标准库（urllib + xml），无第三方依赖。
+
+版本变更（2026-08-08）：
+- 原实现用 DuckDuckGo 的 ddgs 库，其底层实际请求 www.bing.com，
+  国内网络环境请求被拦截/重定向返回 None → 工具永远"搜索失败"。
+- 现改为 Bing 官方 RSS 接口（cn.bing.com/search?q=...&format=rss），
+  国内可直连，返回标准 XML，解析简单且稳定。
+- 函数签名、返回格式、异常兜底与旧版完全一致，上层零改动。
 """
+
+# 响应大小上限：Bing RSS 正常只有几 KB，防止异常/被攻击时返回超大响应撑爆内存
+_MAX_RESPONSE_BYTES = 200_000
 
 
 def web_search(query: str, max_results: int = 3) -> str:
@@ -11,55 +21,56 @@ def web_search(query: str, max_results: int = 3) -> str:
     #          参数：搜索关键词          参数：最多返回几条，默认 3
     #          : str = 传字符串          : int = 3 = 默认值（不传自动用 3）
     #                                              -> str = 返回值是字符串
-    """搜索互联网，返回结果摘要"""
+    """搜索互联网（Bing RSS），返回结果摘要"""
 
     try:
-        # ====== 在函数内部 import ======
-        # 好处：只有调用这个函数时才加载模块。
-        # 如果用户没装这个库但也没用到搜索功能，不会报错。
-        # 注意：duckduckgo_search 包已改名为 ddgs（新版优先，旧版兜底）。
-        try:
-            from ddgs import DDGS
-        except ImportError:
-            from duckduckgo_search import DDGS
+        # ====== 函数内部 import：只有调用时才加载模块 ======
+        import urllib.parse
+        import urllib.request
+        import xml.etree.ElementTree as ET
 
-        # DDGS = DuckDuckGo Search 的客户端类
+        # query 里的中文/空格要 URL 编码，否则 URL 里出现非法字符
+        encoded = urllib.parse.quote(query)
+        # 不带 UA 的话 Bing 会拒绝请求或返回反爬页
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+        }
 
-        # ====== 搜索结果列表 ======
+        # ====== 域名兜底：cn 主用，www 备用 ======
+        # 国内 cn.bing.com 可直连；网络环境变化时换 www 再试一次
+        body = None
+        last_err = None
+        for host in ("cn.bing.com", "www.bing.com"):
+            try:
+                url = f"https://{host}/search?q={encoded}&format=rss"
+                req = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    raw = resp.read()
+                    if len(raw) > _MAX_RESPONSE_BYTES:
+                        raw = raw[:_MAX_RESPONSE_BYTES]
+                    body = raw.decode("utf-8", "ignore")
+                break  # 成功拿到内容就跳出循环
+            except Exception as e:
+                last_err = e  # 记下这次失败，留给兜底报错
+        if not body:
+            return f"搜索失败：{last_err}"
+
+        # ====== 解析 RSS（XML）=======
+        # 结构：<rss><channel><item>...</item>...</channel></rss>
+        # 每个 <item> 里依次有 <title>/<link>/<description>
+        root = ET.fromstring(body)
         results = []
-        # 空列表，等会儿往里塞每条结果
-
-        # ====== 上下文管理器：with ... as ======
-        # with 打开连接 → 用完后自动关闭（不管中间是否出错）
-        # 等价于：ddgs = DDGS() → ... → ddgs.close()
-        with DDGS() as ddgs:
-
-            # ====== 调用搜索 API ======
-            # ddgs.text(query, max_results=max_results)
-            #   ↑ API 的参数名       ↑ 你的变量名
-            #   左边是库作者定死的    右边是你定义的
-            #   虽然同名，但是两个不同的东西
-            #
-            # query 没写 query=query 是因为它是第一个参数，
-            # 位置天然对应，可以省略参数名。
-            # max_results 写了 max_results=max_results 是为了清晰。
-            #
-            for r in ddgs.text(query, max_results=max_results):
-                # r 是每条搜索结果，是一个字典：
-                # {"title": "标题", "href": "网址", "body": "摘要"}
-
-                # ====== f-string 格式化每条结果 ======
-                # f"[{r['title']}]\n{r['href']}\n{r['body']}"
-                #   f"..." = f-string，花括号里放变量
-                #   r['title'] = 标题（字典取值）
-                #   \n = 换行符
-                # 拼成： [标题]\n网址\n摘要
-                results.append(f"[{r['title']}]\n{r['href']}\n{r['body']}")
-                # .append() = 往列表末尾加一个元素
+        for item in root.findall(".//item"):
+            if len(results) >= max_results:
+                break
+            title = item.findtext("title") or ""
+            link = item.findtext("link") or ""
+            desc = (item.findtext("description") or "").strip()
+            results.append(f"[{title}]\n{link}\n{desc}")
 
         # ====== 无结果处理 ======
         if not results:
-            # not [] = True（空列表是"假"的）
             return "没有找到相关结果"
 
         # ====== join 拼接 ======
@@ -69,22 +80,15 @@ def web_search(query: str, max_results: int = 3) -> str:
         #   → "结果1\n\n结果2\n\n结果3"
         return "\n\n".join(results)
 
-    # ====== 异常处理：两层 except ======
-    # except 从上到下匹配，命中一个就跳过后面的
-
-    except ImportError:
-        # ImportError = import 失败（没装 duckduckgo-search）
-        return "错误：请先安装 pip install duckduckgo-search"
-
     except Exception as e:
         # Exception = Python 所有"普通错误"的总父类
-        #   → 网络不通、DuckDuckGo 挂了、返回格式不对...全抓
         # as e = 把异常对象存到变量 e
         # {e} = f-string 把异常描述拼进返回信息
         return f"搜索失败：{e}"
 
 
-# ====== Q&A 问答笔记 ======
+# ====== 旧版（DuckDuckGo/ddgs）Q&A 笔记 ======
+# 以下笔记对应历史实现，已与当前 Bing RSS 代码无关，保留作学习参考。
 #
 # Q1: max_results: int = 3 中的 = 3 是什么？
 # A1: 默认值。调用时不传这个参数自动用 3：web_search("Python") → max_results=3

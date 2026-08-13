@@ -6,6 +6,7 @@ Day 6：Web 服务 —— 把 Agent 变成网页（已更新 Q&A 21 条）
 """
 
 import asyncio
+import hmac
 import json
 import time
 
@@ -82,6 +83,7 @@ async def _stream_llm(messages, tools=None):
                 temperature=config.temperature,
                 max_tokens=config.max_tokens,
                 stream=True,
+                timeout=config.llm_timeout,  # 模型卡死时不再永久挂起
             )
             content_parts = []
             tool_calls = []
@@ -155,7 +157,8 @@ async def auth_middleware(request: Request, call_next):
     # 检查 Authorization: Bearer <key>
     auth = request.headers.get("Authorization", "")
     expected = f"Bearer {config.api_auth_key}"
-    if auth != expected:
+    # 用恒定时间比较（hmac.compare_digest）而非 != —— 防止时序侧信道暴力猜测密钥
+    if not hmac.compare_digest(auth, expected):
         # WARNING：有人带错密钥来敲门——正常用户偶尔敲错没事，
         # 短时间大量 401 就是有人在暴力试探，日志留档才能发现
         client_host = request.client.host if request.client else "unknown"
@@ -598,6 +601,10 @@ async def chat_endpoint(request: Request):
     user_input = body.get("message", "")
     session_id = body.get("session_id", "")
 
+    # 空消息直接拒绝——避免空输入还跑完整 LLM 循环（与 /orchestrate 一致）
+    if not user_input.strip():
+        return JSONResponse({"ok": False, "error": "消息为空"}, status_code=400)
+
     # ---- 输入护栏：拦截 prompt 注入 / 越狱 ----
     if config.guard_enabled:
         input_check = InputGuard.scan(user_input)
@@ -628,87 +635,105 @@ async def chat_endpoint(request: Request):
         # .format() 而不是 f-string 的原因：
         #   JSON 里也是 {}，f-string 会混淆。.format() 只有一个占位符 {}。
 
-        # ====== 按会话取独立记忆（不同用户互不串号） ======
-        mem = get_session_memory(session_id)
-        mem.add_user_message(user_input)
+        # ====== 整体异常兜底 ======
+        # LLM 可能返回畸形结构（如 tool_calls 缺 function 字段）、工具可能抛意外异常。
+        # 不兜底的话 SSE 会静默断流，前端永远等不到 done 信号。这里统一捕获，
+        # 异常时推 error + done 让前端正常收尾；成功路径的 done 也统一由 finally 发，
+        # 保证"有 start 就一定有 done"。
+        try:
+            # ====== 按会话取独立记忆（不同用户互不串号） ======
+            mem = get_session_memory(session_id)
+            mem.add_user_message(user_input)
 
-        # ====== 完整版 ReAct 循环（和 agent.py 一致） ======
-        max_steps = config.max_steps
-        step = 0
+            # ====== 完整版 ReAct 循环（和 agent.py 一致） ======
+            max_steps = config.max_steps
+            step = 0
 
-        while step < max_steps:
-            step += 1
-            logger.info("ReAct step %d/%d", step, max_steps)
+            while step < max_steps:
+                step += 1
+                logger.info("ReAct step %d/%d", step, max_steps)
 
-            tools = get_all_schemas()
+                tools = get_all_schemas()
 
-            # 流式调用 LLM：delta 事件实时推给前端（打字机），final 拿到完整消息
-            final_msg = None
-            async for kind, payload in _stream_llm(mem.get_messages(), tools):
-                if kind == "delta":
-                    yield "data: {}\n\n".format(json.dumps({"type": "delta", "content": payload}))
-                elif kind == "error":
-                    yield "data: {}\n\n".format(json.dumps({"type": "final", "content": payload}))
-                    yield "data: {}\n\n".format(json.dumps({"type": "done"}))
+                # 流式调用 LLM：delta 事件实时推给前端（打字机），final 拿到完整消息
+                final_msg = None
+                async for kind, payload in _stream_llm(mem.get_messages(), tools):
+                    if kind == "delta":
+                        yield "data: {}\n\n".format(
+                            json.dumps({"type": "delta", "content": payload})
+                        )
+                    elif kind == "error":
+                        yield "data: {}\n\n".format(
+                            json.dumps({"type": "final", "content": payload})
+                        )
+                        return
+                    elif kind == "final":
+                        final_msg = payload
+
+                if final_msg is None:
+                    # 主备模型全挂
+                    yield "data: {}\n\n".format(
+                        json.dumps({"type": "final", "content": "所有模型都无法响应，请稍后再试。"})
+                    )
                     return
-                elif kind == "final":
-                    final_msg = payload
 
-            if final_msg is None:
-                # 主备模型全挂
-                yield "data: {}\n\n".format(
-                    json.dumps({"type": "final", "content": "所有模型都无法响应，请稍后再试。"})
-                )
-                yield "data: {}\n\n".format(json.dumps({"type": "done"}))
-                return
-
-            # 不需要工具 → 文本已通过 delta 流式展示，这里对完整文本做输出护栏校验
-            if not final_msg["tool_calls"]:
-                final_text = final_msg["content"] or ""
-                if config.guard_enabled:
-                    output_check = OutputGuard.scan(final_text)
-                    final_text = (
-                        "[输出已被安全护栏拦截]" if output_check.blocked else output_check.sanitized
+                # 不需要工具 → 文本已通过 delta 流式展示，这里对完整文本做输出护栏校验
+                if not final_msg["tool_calls"]:
+                    final_text = final_msg["content"] or ""
+                    if config.guard_enabled:
+                        output_check = OutputGuard.scan(final_text)
+                        final_text = (
+                            "[输出已被安全护栏拦截]"
+                            if output_check.blocked
+                            else output_check.sanitized
+                        )
+                    mem.add_assistant_message(final_text)
+                    # 用护栏处理后的完整文本覆盖前端展示（PII 已脱敏 / 有害内容已拦截）
+                    yield "data: {}\n\n".format(
+                        json.dumps({"type": "final", "content": final_text})
                     )
-                mem.add_assistant_message(final_text)
-                # 用护栏处理后的完整文本覆盖前端展示（PII 已脱敏 / 有害内容已拦截）
-                yield "data: {}\n\n".format(json.dumps({"type": "final", "content": final_text}))
-                yield "data: {}\n\n".format(json.dumps({"type": "done"}))
-                return
+                    return
 
-            # 需要工具 → 写入记忆并逐个执行
-            tool_calls_list = final_msg["tool_calls"]
-            mem.add_assistant_message(final_msg["content"] or "", tool_calls_list)
+                # 需要工具 → 写入记忆并逐个执行
+                tool_calls_list = final_msg["tool_calls"]
+                mem.add_assistant_message(final_msg["content"] or "", tool_calls_list)
 
-            # 逐个执行工具
-            for tc in tool_calls_list:
-                name = tc["function"]["name"]
-                try:
-                    args = json.loads(tc["function"]["arguments"])
-                except (json.JSONDecodeError, TypeError):
-                    logger.warning("工具 %s 参数解析失败：%s", name, tc["function"]["arguments"])
-                    result = f"工具参数解析失败：{tc['function']['arguments']}"
-                else:
-                    # 在独立线程里执行工具——事件循环线程里不能 asyncio.run()
-                    result = await asyncio.to_thread(execute, name, **args)
+                # 逐个执行工具
+                for tc in tool_calls_list:
+                    name = tc["function"]["name"]
+                    try:
+                        args = json.loads(tc["function"]["arguments"])
+                    except (json.JSONDecodeError, TypeError):
+                        logger.warning("工具 %s 参数解析失败：%s", name, tc["function"]["arguments"])
+                        result = f"工具参数解析失败：{tc['function']['arguments']}"
+                    else:
+                        # 在独立线程里执行工具——事件循环线程里不能 asyncio.run()
+                        result = await asyncio.to_thread(execute, name, **args)
 
-                yield "data: {}\n\n".format(
-                    json.dumps(
-                        {
-                            "type": "tool",
-                            "tool": name,
-                            "result": result,
-                        }
+                    yield "data: {}\n\n".format(
+                        json.dumps(
+                            {
+                                "type": "tool",
+                                "tool": name,
+                                "result": result,
+                            }
+                        )
                     )
-                )
 
-                mem.add_tool_result(tc["id"], result)
-            # 循环继续——AI 看到工具结果后决定是否还需要更多工具
+                    mem.add_tool_result(tc["id"], result)
+                # 循环继续——AI 看到工具结果后决定是否还需要更多工具
 
-        yield "data: {}\n\n".format(
-            json.dumps({"type": "final", "content": "达到最大步数，暂时无法完成。"})
-        )
-        yield "data: {}\n\n".format(json.dumps({"type": "done"}))
+            yield "data: {}\n\n".format(
+                json.dumps({"type": "final", "content": "达到最大步数，暂时无法完成。"})
+            )
+        except Exception as e:
+            logger.error("SSE 流异常：%s", e)
+            yield "data: {}\n\n".format(
+                json.dumps({"type": "final", "content": f"处理中断：{e}"})
+            )
+        finally:
+            # 无论成功/失败都补一个 done——前端靠它解锁输入框
+            yield "data: {}\n\n".format(json.dumps({"type": "done"}))
 
     # ====== 返回 SSE 流 ======
     return StreamingResponse(stream(), media_type="text/event-stream")
@@ -788,7 +813,8 @@ async def rag_upload(request: Request):
     if not text.strip():
         return {"ok": False, "error": "内容为空"}
 
-    count = rag.ingest(text, source)
+    # model.encode 是 CPU 密集操作——放到独立线程执行，避免阻塞事件循环
+    count = await asyncio.to_thread(rag.ingest, text, source)
     return {"ok": True, "chunks": count, "total": len(rag.chunks)}
 
 
@@ -798,7 +824,8 @@ async def rag_search(q: str = ""):
     """搜索知识库"""
     if not q.strip():
         return {"ok": False, "error": "查询为空"}
-    results = rag.retrieve(q)
+    # model.encode 是 CPU 密集操作——放到独立线程执行，避免阻塞事件循环
+    results = await asyncio.to_thread(rag.retrieve, q)
     return {"ok": True, "query": q, "results": results, "count": len(results)}
 
 
@@ -818,8 +845,9 @@ if __name__ == "__main__":
 
     if not config.api_auth_key:
         logger.warning(
-            "未配置 API_AUTH_KEY——服务无鉴权对外开放，且含 execute_code（任意代码执行）。"
-            "请仅在本地/可信环境运行，公网部署务必先设置 API_AUTH_KEY！"
+            "未配置 API_AUTH_KEY——服务无鉴权运行。默认仅监听 127.0.0.1（本机），"
+            "且含 execute_code（任意代码执行）。公网部署务必显式设置 HOST=0.0.0.0 "
+            "并同时配置 API_AUTH_KEY，否则任何人可匿名执行代码！"
         )
 
     uvicorn.run(app, host=config.host, port=config.port, access_log=False)

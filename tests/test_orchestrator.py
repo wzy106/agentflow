@@ -12,7 +12,6 @@ import json
 
 import pytest
 
-
 # ====================================================================
 # 纯逻辑测试（不调 LLM）
 # ====================================================================
@@ -25,10 +24,12 @@ class TestDecomposeParsing:
         from orchestrator import Orchestrator
 
         orch = Orchestrator()
-        content = json.dumps([
-            {"agent": "search", "task": "搜索最新价格"},
-            {"agent": "analyze", "task": "计算平均值"},
-        ])
+        content = json.dumps(
+            [
+                {"agent": "search", "task": "搜索最新价格"},
+                {"agent": "analyze", "task": "计算平均值"},
+            ]
+        )
         result = orch._parse_decompose_result(content)
         assert len(result) == 2
         assert result[0]["agent"] == "search"
@@ -85,12 +86,32 @@ class TestDecomposeParsing:
         from orchestrator import Orchestrator
 
         orch = Orchestrator()
-        content = json.dumps([
-            {"agent": "search", "task": "搜索"},
-            {"agent": "hacker", "task": "做坏事"},  # 不在蓝图中
-            {"agent": "analyze", "task": "计算"},
-            {"agent": "default", "task": "兜底"},  # default 不算专家，应过滤
-        ])
+        content = json.dumps(
+            [
+                {"agent": "search", "task": "搜索"},
+                {"agent": "hacker", "task": "做坏事"},  # 不在蓝图中
+                {"agent": "analyze", "task": "计算"},
+                {"agent": "default", "task": "兜底"},  # default 不算专家，应过滤
+            ]
+        )
+        result = orch._parse_decompose_result(content)
+        assert len(result) == 2
+        valid_names = {t["agent"] for t in result}
+        assert valid_names == {"search", "analyze"}
+
+    def test_parse_mixed_dirty_list(self):
+        """列表混入非 dict 脏元素时，保留有效子任务而不是整体返回空"""
+        from orchestrator import Orchestrator
+
+        orch = Orchestrator()
+        content = json.dumps(
+            [
+                {"agent": "search", "task": "搜索"},
+                "hello",  # 脏数据：不是 dict
+                123,  # 脏数据：不是 dict
+                {"agent": "analyze", "task": "计算"},
+            ]
+        )
         result = orch._parse_decompose_result(content)
         assert len(result) == 2
         valid_names = {t["agent"] for t in result}
@@ -219,8 +240,9 @@ class TestAgentIsolation:
 class TestDispatchIsolation:
     """dispatch 阶段——并行执行时 Agent 互不干扰"""
 
+    @pytest.mark.slow
     def test_dispatch_returns_correct_structure(self):
-        """dispatch 返回结果的结构正确"""
+        """dispatch 返回结果的结构正确（真实调子 Agent → LLM）"""
         from orchestrator import Orchestrator
 
         orch = Orchestrator()
@@ -343,7 +365,11 @@ class TestSummarize:
             {"agent": "analyze", "task": "计算 1+2"},
         ]
         results = [
-            {"agent": "search", "task": "搜索 Python 最新版本", "result": "Python 最新稳定版是 3.12"},
+            {
+                "agent": "search",
+                "task": "搜索 Python 最新版本",
+                "result": "Python 最新稳定版是 3.12",
+            },
             {"agent": "analyze", "task": "计算 1+2", "result": "1+2 = 3"},
         ]
 

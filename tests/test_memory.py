@@ -152,6 +152,16 @@ class TestConversationMemoryTrim:
         # 15 < 20，不触发裁剪
         assert len(mem.messages) == 15
 
+    def test_trim_survives_fully_cleaned_window(self):
+        """窗口全是孤儿 tool 消息时 _clean_window 会清空窗口——_trim 必须不抛 IndexError（回归）"""
+        mem = ConversationMemory(system_prompt="s", max_messages=2)  # keep = 2*3//2 = 3
+        for i in range(20):
+            mem.add_tool_result(f"tc{i}", "r")  # 直接 append，不触发 _trim
+        # add() 触发 _trim：窗口取最后 3 条，全是 tool → _clean_window 清空
+        mem.add("tool", "last", tool_call_id="x")
+        # 到达这里说明 _trim 没在空窗口上取 [0]
+        assert mem.messages == []
+
 
 class TestConversationMemoryClear:
     """clear() 重置"""

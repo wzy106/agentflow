@@ -231,6 +231,45 @@ class TestChatStreaming:
         assert delta_text == final_content == "你好"
 
 
+class TestChatRobustness:
+    """/chat 健壮性——空消息校验 + SSE 异常兜底"""
+
+    def test_chat_empty_message_rejected(self, client):
+        """空白消息返回 400，不再跑完整 LLM 循环"""
+        response = client.post("/chat", json={"message": "   "}, headers=client.auth_headers)
+        assert response.status_code == 400
+        data = response.json()
+        assert data["ok"] is False
+
+    def test_chat_sse_recovers_from_internal_error(self, client, monkeypatch):
+        """SSE 流中途抛异常必须兜底推 final + done，不能静默断流（回归）"""
+        import json
+
+        import server as server_mod
+
+        async def boom(messages, tools=None):
+            raise RuntimeError("模拟内部异常")
+            yield  # pragma: no cover  # 有 yield 才算是 async generator
+
+        monkeypatch.setattr(server_mod, "_stream_llm", boom)
+        response = client.post(
+            "/chat",
+            json={"message": "hello", "session_id": "err-test"},
+            headers=client.auth_headers,
+        )
+        assert response.status_code == 200
+        events = [
+            json.loads(line[6:])
+            for line in response.text.splitlines()
+            if line.startswith("data: ")
+        ]
+        kinds = [e["type"] for e in events]
+        # 有 start 就一定有 done（finally 收尾），且异常被转成 final/error 提示
+        assert kinds[0] == "start"
+        assert kinds[-1] == "done"
+        assert any(e["type"] == "final" for e in events)
+
+
 class TestAuthMiddleware:
     """认证中间件"""
 

@@ -29,6 +29,10 @@ from logger import get_logger
 
 logger = get_logger(__name__)
 
+# 模块级共享 LLM client——Orchestrator 每请求都会新建（server /orchestrate、
+# /fraud/check 各一个），若每次再各建一个 OpenAI() 就是连接池浪费。这里全局共享。
+_llm_client = OpenAI(api_key=config.api_key, base_url=config.base_url)
+
 # ====== 专家 Agent 描述（给 LLM 拆任务看的） ======
 # 工具分配已移到 agent_factory.py 的 AGENT_BLUEPRINTS 中管理
 # Orchestrator 只需知道"有哪些 Agent 可用、各自能干什么"
@@ -77,7 +81,7 @@ class Orchestrator:
     """
 
     def __init__(self):
-        self.llm_client = OpenAI(api_key=config.api_key, base_url=config.base_url)
+        self.llm_client = _llm_client  # 复用模块级共享 client（单连接池）
         self.factory = AgentFactory()
 
     # ====================================================================
@@ -140,6 +144,7 @@ class Orchestrator:
                         {"role": "user", "content": user_input},
                     ],
                     temperature=0.3,  # 低温度 = 更确定性的拆解结果
+                    timeout=config.llm_timeout,  # 模型卡死时不再永久挂起
                 )
             )
             content = response.choices[0].message.content
@@ -150,27 +155,25 @@ class Orchestrator:
 
     def _parse_decompose_result(self, content: str) -> list[dict]:
         """解析 LLM 返回的 JSON——做好最坏打算"""
+        text = (content or "").strip()  # content 可能是 None（API 返回空）
+        if text.startswith("```"):
+            parts = text.split("\n", 1)
+            if len(parts) != 2:
+                return []  # 只有 "```" 这种残缺代码块，没有内容可解析
+            text = parts[1]
+            if text.endswith("```"):
+                text = text[:-3]
         try:
-            text = content.strip()
-            if text.startswith("```"):
-                parts = text.split("\n", 1)
-                if len(parts) == 2:
-                    text = parts[1]
-                    if text.endswith("```"):
-                        text = text[:-3]
-                else:
-                    # 只有 "```" 这种残缺代码块，没有内容可解析
-                    return []
             subtasks = json.loads(text)
-            if not isinstance(subtasks, list):
-                return []
-            # 过滤：agent 名必须在工厂蓝图中（default 除外——那是兜底，不算专家）
-            valid_agents = set(self.factory.list_blueprints()) - {"default"}
-            valid = [t for t in subtasks if t.get("agent") in valid_agents]
-            return valid
-        except (json.JSONDecodeError, AttributeError):
-            logger.warning("无法解析 LLM 拆解结果，原文：%s", content[:200])
+        except json.JSONDecodeError:
+            logger.warning("无法解析 LLM 拆解结果，原文：%s", (content or "")[:200])
             return []
+        if not isinstance(subtasks, list):
+            return []
+        # 过滤：agent 名必须在工厂蓝图中（default 除外——那是兜底，不算专家）
+        valid_agents = set(self.factory.list_blueprints()) - {"default"}
+        # 逐个校验：元素可能不是 dict，不能因为一个脏元素丢掉全部有效子任务
+        return [t for t in subtasks if isinstance(t, dict) and t.get("agent") in valid_agents]
 
     # ====================================================================
     # 步骤 2：并行分派
@@ -221,6 +224,7 @@ class Orchestrator:
                         },
                     ],
                     temperature=0.7,
+                    timeout=config.llm_timeout,  # 模型卡死时不再永久挂起
                 )
             )
             return response.choices[0].message.content

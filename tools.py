@@ -9,6 +9,7 @@ Day 4-5：工具注册表（插件式工具系统）
 """
 
 import asyncio
+import atexit
 from concurrent.futures import ThreadPoolExecutor
 
 from calculator import safe_calc
@@ -24,6 +25,8 @@ logger = get_logger(__name__)
 # 线程池：用于在"已有运行中事件循环"的场景下跑协程工具。
 # 见 _run_coroutine() 的说明。
 _executor = ThreadPoolExecutor(max_workers=4)
+# 进程退出时回收线程池——避免残留工作线程导致退出卡顿/资源泄漏
+atexit.register(_executor.shutdown, wait=False)
 # __name__ = "tools" → logger 名字 "agent.tools"——日志里一眼看出是工具层打的
 
 

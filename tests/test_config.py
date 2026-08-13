@@ -105,6 +105,28 @@ class TestConfigEnvOverride:
         importlib.reload(config)
         assert config.Config().primary_model == "test-model-x"
 
+    def test_invalid_int_falls_back_to_default(self, monkeypatch):
+        """非法整数环境变量（如 MAX_STEPS=abc）回退默认值，不再导致 import 崩溃"""
+        monkeypatch.setenv("MAX_STEPS", "not-a-number")
+        import config
+
+        importlib.reload(config)
+        assert config.Config().max_steps == 10
+
+    def test_invalid_float_falls_back_to_default(self, monkeypatch):
+        monkeypatch.setenv("TEMPERATURE", "hot")
+        import config
+
+        importlib.reload(config)
+        assert config.Config().temperature == 0.7
+
+    def test_invalid_port_falls_back_to_default(self, monkeypatch):
+        monkeypatch.setenv("PORT", "abc")
+        import config
+
+        importlib.reload(config)
+        assert config.Config().port == 9000
+
 
 class TestConfigSingleton:
     """config 单例"""
@@ -126,6 +148,7 @@ class TestConfigSingleton:
             "max_steps",
             "temperature",
             "max_tokens",
+            "llm_timeout",
             "embedding_model",
             "rag_data_dir",
             "api_auth_key",
@@ -135,3 +158,9 @@ class TestConfigSingleton:
         ]
         for attr in attrs:
             assert hasattr(config, attr), f"缺少属性: {attr}"
+
+    def test_llm_timeout_is_int(self, restore_config):
+        from config import config
+
+        assert isinstance(config.llm_timeout, int)
+        assert config.llm_timeout > 0

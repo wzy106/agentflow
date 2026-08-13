@@ -18,6 +18,11 @@ from tools import execute, get_schemas_for
 
 logger = get_logger(__name__)
 
+# 模块级共享 LLM client——所有 Agent 实例复用同一连接池。
+# 否则每个 Agent / 每个请求各建一个 OpenAI()（各自开一个 httpx 连接池），
+# 多 Agent 调度时一次请求会白白建 3-4 个连接池。
+_shared_client = OpenAI(api_key=config.api_key, base_url=config.base_url)
+
 
 class Agent:
     """一个能独立执行 ReAct 循环的 AI Agent。
@@ -40,10 +45,12 @@ class Agent:
         temperature=None,
         max_tokens=None,
         enable_guard=None,
+        client=None,
     ):
         self.name = name
         self.logger = get_logger(f"agent.{name}")
-        self.client = OpenAI(api_key=config.api_key, base_url=config.base_url)
+        # 不传 client 时复用模块级共享 client（单连接池），测试可注入 mock
+        self.client = client or _shared_client
         self.memory = ConversationMemory(system_prompt=system_prompt or config.system_prompt)
         self.allowed_tools = allowed_tools
         self.temperature = temperature if temperature is not None else config.temperature
@@ -61,6 +68,7 @@ class Agent:
                     "messages": messages,
                     "temperature": self.temperature,
                     "max_tokens": self.max_tokens,
+                    "timeout": config.llm_timeout,  # 模型卡死时不再永久挂起
                 }
                 if tools:
                     kwargs["tools"] = tools
@@ -164,15 +172,30 @@ def chat(user_input: str) -> str:
     return _default_agent.chat(user_input)
 
 
-# ====== 测试 ======
+# ====== 手动冒烟演示（不是自动化测试） ======
+# 依赖真实 LLM（API key + 网络 + 花钱），输出非确定、无法断言——只做人工验证：
+#   1. ReAct 循环能跑通、工具能真正被调用
+#   2. 每次新建 Agent 实例保证记忆隔离（旧版共用 _default_agent 单例，
+#      三个用例之间上下文互相污染、结果受顺序影响）
+# 真正的自动化测试在 tests/ 目录。
 if __name__ == "__main__":
-    print("测试 1：计算")
-    print(chat("12345 乘以 67890 等于多少"))
-    print("\n" + "=" * 50 + "\n")
 
-    print("测试 2：搜索")
-    print(chat("搜索 Python 最新版本"))
-    print("\n" + "=" * 50 + "\n")
+    def smoke(name: str, prompt: str, expect_tool: str) -> None:
+        agent = Agent(name=f"smoke-{name}")  # 独立记忆，互不干扰
+        print(f"===== {name} =====")
+        print(agent.chat(prompt))
+        used = sorted(
+            {
+                tc["function"]["name"]
+                for msg in agent.memory.messages
+                if msg.get("role") == "assistant"
+                for tc in msg.get("tool_calls", [])
+            }
+        )
+        mark = "OK" if expect_tool in used else "MISS"
+        print(f"[{mark}] 期望调用工具 {expect_tool}，实际调用：{used or '无'}")
+        print("=" * 50 + "\n")
 
-    print("测试 3：代码执行")
-    print(chat("写 Python 代码计算斐波那契数列前 20 项的和"))
+    smoke("计算", "12345 乘以 67890 等于多少", "calculate")
+    smoke("搜索", "搜索 Python 最新版本", "web_search")
+    smoke("代码执行", "请调用代码执行工具，用 Python 计算斐波那契数列前 20 项的和", "execute_code")

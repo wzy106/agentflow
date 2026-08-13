@@ -70,6 +70,13 @@ class TestExecuteCodeEdgeCases:
         result = await execute_code("x = 1 + 1")
         assert "无输出" in result
 
+    @pytest.mark.asyncio
+    async def test_huge_output_truncated(self):
+        """海量输出被截断，不会让结果无限膨胀（回归）"""
+        result = await execute_code("print('x' * 100000)")
+        assert "已截断" in result
+        assert len(result) < 50_000
+
 
 class TestExecuteCodeErrors:
     """错误处理"""

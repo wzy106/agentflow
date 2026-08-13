@@ -47,7 +47,7 @@ Agent 核心
 RAG 向量检索
   ├── sentence-transformers (embedding)
   ├── FAISS (向量索引)
-  └── pickle (持久化)
+  └── JSON (持久化)  ← 惰性加载：import 秒开，不背 torch 包袱
 ```
 
 ---
@@ -134,7 +134,7 @@ myagent/
 ├── Dockerfile            ← 容器化构建
 ├── docker-compose.yml    ← 一键编排
 ├── requirements.txt      ← Python 依赖
-└── tests/                ← pytest 单元测试（298 tests）
+└── tests/                ← pytest 单元测试（313 tests，真实 LLM 用例标 @slow）
 ```
 
 ---
@@ -176,15 +176,18 @@ python eval.py --quick     # 快速模式（每类 5 条）
 
 ### ⚠️ 安全提示（部署前必读）
 
-默认配置 `HOST=0.0.0.0` + **未设置 `API_AUTH_KEY` 时认证完全关闭**，且工具包含 `execute_code`（子进程任意代码执行）与 `/rag/upload` 文档上传。**直接按默认配置启动 = 对网络开放一个无鉴权、可执行任意代码的服务。**
+默认监听 `127.0.0.1`（仅本机可访问），且**未设置 `API_AUTH_KEY` 时认证完全关闭**，工具包含 `execute_code`（子进程任意代码执行）与 `/rag/upload` 文档上传。
 
-- 本机开发 / 学习：没问题，`localhost` 只有你自己能访问。
-- 局域网 / 公网演示：**务必先在 `.env` 设置 `API_AUTH_KEY`**，否则任何能访问 9000 端口的人都能执行代码。
+- 本机开发 / 学习：默认配置就安全，`localhost` 只有你自己能访问。
+- 局域网 / 公网演示：**必须在 `.env` 显式设置 `HOST=0.0.0.0` 并配置 `API_AUTH_KEY`**，否则任何能访问 9000 端口的人都能匿名执行代码。
 
 ```bash
-# .env 增加一行
+# .env 增加两行
+HOST=0.0.0.0
 API_AUTH_KEY=换成你自己的强随机串
 ```
+
+> 补充：`execute_code` 是**子进程隔离，不是安全沙箱**（进程隔离 ≠ 权限隔离）。对不可信代码做权限隔离需走 Docker / seccomp，生产部署务必容器化。
 
 ---
 
@@ -200,9 +203,39 @@ LLM 不是一次性回答——多轮 Think → Act → Observe，直到信息�
 Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。每个 Agent 有独立工具集、温度和记忆，互不干扰。
 
 ### 安全沙箱
-- 计算器：白名单 → compile → co_names 审查 → 空 __builtins__
-- 代码执行：子进程隔离 + asyncio 超时自动 kill
-- 输入过滤：prompt 注入拦截
+- 计算器：白名单 → compile → co_names 审查 → 空 __builtins__ + AST 计算量预检
+- 代码执行：子进程隔离 + asyncio 超时自动 kill + 输出截断
+- 输入过滤：prompt 注入拦截 + 输出 PII 脱敏
+
+---
+
+## 稳定性与安全加固（2026-08 全量扫描）
+
+对全项目做了一次代码体检，修复安全、正确性、性能问题，每个都补了回归测试。
+
+### 安全
+- **默认监听 `127.0.0.1`**：之前默认 `0.0.0.0`，配合无鉴权 + `execute_code` 是 RCE 风险源
+- **RAG 持久化 `pickle` → `JSON`**：消除 `pickle.load` 反序列化 RCE 面（旧数据自动迁移）
+- **SSE 流异常兜底**：`/chat` 生成器包 `try/except/finally`，畸形返回不再静默断流，保证必有 `done`
+- **认证恒定时间比较**：`hmac.compare_digest` 替代 `!=`，防时序侧信道
+- **计算器补 Attribute 绕过**：`math.pow(2, 10**9)` 这类 `ast.Attribute` 写法不再漏检
+- **代码执行输出截断**：`print` 海量数据不再撑爆结果
+
+### 正确性
+- **LLM 调用统一超时**（`LLM_TIMEOUT`，默认 60s）：模型卡死不再永久挂起
+- **RAG 接口 `to_thread`**：`model.encode` CPU 密集不再阻塞事件循环
+- **`/chat` 空消息校验**（返回 400）
+- **记忆 `_trim()` 空窗口越界修复**
+
+### 性能
+- **RAG 惰性加载**：embedding 模型延迟到首次使用时加载 → pytest collection 107s → **0.7s**，`import server` 107s → **1.4s**
+- **共享 LLM client**：多 Agent 复用单连接池，不再每请求建 3-4 个
+
+### 健壮性
+- `config.py` 数值解析容错（非法环境变量回退默认，不再 import 崩溃）
+- `web_search` 响应大小上限、`tools` 线程池 atexit 回收
+- 新增 `.env.example` 配置模板
+- 真实 LLM 集成测试统一标记 `@slow`，默认 pytest 不触发真实调用
 
 ---
 
@@ -217,7 +250,7 @@ Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。
 | DuckDuckGo Search | 免费网页搜索 |
 | asyncio | 异步编程 |
 | Docker + docker-compose | 容器化部署 |
-| pytest | 单元测试 (298 tests) |
+| pytest | 单元测试 (313 tests) |
 | black + ruff | 代码规范 |
 
 ---

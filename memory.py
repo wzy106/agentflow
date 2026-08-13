@@ -94,7 +94,8 @@ class ConversationMemory:
         if len(self.messages) > self.max_messages * 2:
             keep = min(self.max_messages * 3 // 2, len(self.messages))
             self.messages = self._clean_window(self.messages[-keep:])
-            if self.system_prompt and self.messages[0].get("role") != "system":
+            # 窗口可能被 _clean_window 整个清空（全是孤儿 tool 消息），需判空再取 [0]
+            if self.system_prompt and self.messages and self.messages[0].get("role") != "system":
                 self.messages.insert(0, {"role": "system", "content": self.system_prompt})
 
     def clear(self) -> None:

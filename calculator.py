@@ -54,9 +54,16 @@ def _reject_dangerous(expression: str):
                 return "禁止嵌套/动态幂运算（可能指数爆炸）"
 
         # 危险函数：参数必须是受控的小常量
+        # 注意：函数名可能来自 ast.Name（factorial(...)）也可能是 ast.Attribute
+        # （math.factorial(...)）——两者都要查，否则 Attribute 写法会绕过检查。
         if isinstance(node, ast.Call):
-            name = node.func.id if isinstance(node.func, ast.Name) else None
-            if name in ("factorial", "comb", "perm"):
+            if isinstance(node.func, ast.Name):
+                name = node.func.id
+            elif isinstance(node.func, ast.Attribute):
+                name = node.func.attr
+            else:
+                name = None
+            if name in ("factorial", "comb", "perm", "exp"):
                 arg = _const_int(node.args[0]) if node.args else None
                 if arg is None or arg > _MAX_BIGFUNC_ARG:
                     return f"{name} 参数过大或为复杂表达式，超出安全计算范围"

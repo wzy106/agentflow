@@ -26,6 +26,7 @@ class TestCheckListingValidation:
 class TestFraudPipelineIntegration:
     """check_listing() —— 端到端集成测试（需 LLM）"""
 
+    @pytest.mark.slow
     @pytest.mark.asyncio
     async def test_simple_listing(self):
         """基本二手信息：正常描述 + 正常价格"""
@@ -44,6 +45,7 @@ class TestFraudPipelineIntegration:
             for keyword in ["价格", "市场", "风险", "安全", "正常", "评估"]
         )
 
+    @pytest.mark.slow
     @pytest.mark.asyncio
     async def test_suspicious_listing(self):
         """可疑二手信息：极低价格 + 私下交易话术"""
@@ -62,6 +64,7 @@ class TestFraudPipelineIntegration:
             for keyword in ["价格", "市场", "风险", "安全", "评估", "预警", "可疑"]
         )
 
+    @pytest.mark.slow
     @pytest.mark.asyncio
     async def test_normal_listing_no_panic(self):
         """正常商品不应被误判为高风险"""
@@ -75,6 +78,7 @@ class TestFraudPipelineIntegration:
         assert result is not None
         assert len(result) > 0
 
+    @pytest.mark.slow
     @pytest.mark.asyncio
     async def test_result_is_string(self):
         """返回的一定是字符串"""
