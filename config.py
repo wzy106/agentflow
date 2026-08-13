@@ -108,6 +108,27 @@ class Config:
     host = os.getenv("HOST", "127.0.0.1")
     port = _get_int("PORT", "9000")
 
+    # ========== MySQL 配置（Day 56：对话持久化） ==========
+    mysql_host = os.getenv("MYSQL_HOST", "127.0.0.1")
+    mysql_port = _get_int("MYSQL_PORT", "3306")
+    mysql_user = os.getenv("MYSQL_USER", "root")
+    mysql_password = os.getenv("MYSQL_PASSWORD", "agentflow")
+    mysql_db = os.getenv("MYSQL_DB", "agentflow")
+    # 会话记忆存储后端：memory=内存（默认，零依赖）/ mysql=MySQL 持久化（重启不丢）
+    memory_storage = os.getenv("MEMORY_STORAGE", "memory")
+
+    # ========== Redis 配置（Day 56：缓存层） ==========
+    redis_url = os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0")
+    cache_enabled = os.getenv("CACHE_ENABLED", "true").lower() in ("true", "1", "yes")
+    # RAG 检索结果缓存 TTL（秒）
+    rag_cache_ttl = _get_int("RAG_CACHE_TTL", "300")
+
+    # ========== 生产 API 配置（Day 56：对比评测） ==========
+    # 不配置则 eval_compare.py 自动跳过该 provider，不影响本地 Ollama 运行
+    deepseek_api_key = os.getenv("DEEPSEEK_API_KEY", "")
+    deepseek_base_url = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1")
+    deepseek_model = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
+
     # ========== Log 配置（Day 25） ==========
     # log_level：日志级别门槛，低于它的日志直接丢弃。
     #   DEBUG < INFO < WARNING < ERROR < CRITICAL

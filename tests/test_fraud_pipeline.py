@@ -41,8 +41,7 @@ class TestFraudPipelineIntegration:
         assert len(result) > 0
         # 应该有价格分析或风险评估相关内容
         assert any(
-            keyword in result
-            for keyword in ["价格", "市场", "风险", "安全", "正常", "评估"]
+            keyword in result for keyword in ["价格", "市场", "风险", "安全", "正常", "评估"]
         )
 
     @pytest.mark.slow

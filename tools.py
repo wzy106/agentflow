@@ -192,7 +192,8 @@ register(
 
 register(
     "execute_code",
-    "在沙箱中执行 Python 代码并返回输出",
+    "在沙箱中执行 Python 代码并返回输出。沙箱自动优先使用 Docker 容器"
+    "（禁网 + 限内存/CPU），Docker 不可用时回退到本机子进程。",
     {"code": {"type": "string", "description": "要执行的 Python 代码"}},
     execute_code,
 )

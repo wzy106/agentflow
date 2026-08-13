@@ -11,3 +11,6 @@ pytest-asyncio>=0.21.0
 httpx>=0.24.0
 ruff>=0.4.0
 black>=24.0.0
+# Day 56+：对话持久化 + 缓存
+pymysql>=1.0.0    # MySQL 连接（原生 SQL，教学价值）
+redis>=5.0.0      # Redis 缓存

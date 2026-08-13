@@ -19,6 +19,11 @@ services:
       - RAG_DATA_DIR=/app/data/rag
       # 覆盖 .env 里的 localhost（容器内 localhost 指向容器自己）
       - OPENAI_BASE_URL=http://host.docker.internal:11434/v1
+      # Day 56：连 compose 网络里的 mysql/redis 服务（服务名即主机名）
+      - MYSQL_HOST=mysql
+      - MEMORY_STORAGE=mysql
+      - REDIS_URL=redis://redis:6379/0
+      - CACHE_ENABLED=true
     # 数据卷：RAG 知识库持久化到宿主机（容器删了数据还在）
     volumes:
       - ./data/rag:/app/data/rag
@@ -26,5 +31,42 @@ services:
       - ~/.cache/huggingface:/root/.cache/huggingface
       # 日志落宿主机——容器删了/重建了日志还在，出问题能回头查（Day 25）
       - ./logs:/app/logs
+    # 等 MySQL/Redis 健康后再启动（避免服务一启动就连不上库）
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     # 重启策略：崩了自动重启
+    restart: unless-stopped
+
+  mysql:
+    image: mysql:8
+    container_name: agentflow-mysql
+    environment:
+      - MYSQL_ROOT_PASSWORD=agentflow
+      - MYSQL_DATABASE=agentflow
+    ports:
+      - "3306:3306"
+    volumes:
+      - ./data/mysql:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-u", "root", "-pagentflow"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  redis:
+    image: redis:7
+    container_name: agentflow-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - ./data/redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
     restart: unless-stopped

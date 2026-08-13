@@ -5,22 +5,43 @@ Day 12：对话记忆 —— 让 AI 记住之前的对话
 以前每次 chat() 都新建 messages 列表，AI 像金鱼一样转身就忘。
 """
 
+import contextlib
+
 
 class ConversationMemory:
     """对话记忆——维护消息历史，限制最大长度"""
 
-    def __init__(self, system_prompt: str = "", max_messages: int = 20):
+    def __init__(
+        self,
+        system_prompt: str = "",
+        max_messages: int = 20,
+        persist=None,
+        session_id: str = "",
+    ):
         """
         新建一本日记本。
         __init__ 是 Python 内置方法——创建对象时自动调用（双下划线是固定格式）。
         system_prompt：规矩，记在日记本第一页（永远不撕）
         max_messages：最多保留多少条（滑动窗口上限）
+        persist：可选的回调函数 persist(session_id, msg)——每写一条消息就调一次，
+                 用于把消息落库（Day 56）。传 None = 纯内存，不做任何持久化。
+        session_id：会话标识，配合 persist 使用（哪个会话的消息写哪本库）。
         """
         self.system_prompt = system_prompt
         self.max_messages = max_messages
+        self.persist = persist
+        self.session_id = session_id
         self.messages = []  # 日记本内页，初始为空
         if system_prompt:  # 如果给了规矩，写进第一页
             self.messages.append({"role": "system", "content": system_prompt})
+
+    def _append(self, msg: dict) -> None:
+        """统一追加入口：写内存 + 触发持久化回调。持久化失败不影响主流程。"""
+        self.messages.append(msg)
+        if self.persist:
+            # 落库失败不拖垮对话（内存里已有，下一条会重试/下次加载兜底）
+            with contextlib.suppress(Exception):
+                self.persist(self.session_id, msg)
 
     def add(self, role: str, content: str, **kwargs) -> None:
         """
@@ -33,7 +54,7 @@ class ConversationMemory:
         msg.update(kwargs)  # update 是 Python 字典自带的方法——合并额外字段
         # 如果 kwargs 里有 tool_call_id，update 后 msg 里就多了一个 tool_call_id 字段
         # 如果 kwargs 是空的，update 什么也不加
-        self.messages.append(msg)
+        self._append(msg)
         self._trim()  # 写完了检查厚度——太厚就撕旧页
 
     @staticmethod
@@ -72,11 +93,11 @@ class ConversationMemory:
         msg = {"role": "assistant", "content": text or ""}
         if tool_calls:
             msg["tool_calls"] = tool_calls
-        self.messages.append(msg)
+        self._append(msg)
 
     def add_tool_result(self, tool_call_id: str, result: str) -> None:
         """帮你记"工具执行结果"——贴上角色标签和调用 ID"""
-        self.messages.append(
+        self._append(
             {
                 "role": "tool",
                 "tool_call_id": tool_call_id,

@@ -114,27 +114,31 @@ RAG 向量检索
 ```
 myagent/
 ├── server.py             ← FastAPI Web 服务 + SSE 流式 + 网页界面
-├── agent.py              ← Agent 核心：ReAct 循环 + 模型降级
+├── agent.py              ← Agent 核心：ReAct 循环 + 模型降级 + 可注入模型/client
 ├── orchestrator.py       ← 多 Agent 调度器：拆 → 派 → 合
 ├── agent_factory.py      ← Agent 工厂：蓝图 + 缓存 + 动态创建
 ├── tools.py              ← 工具注册表：register + execute + 重试
 ├── calculator.py         ← 安全计算器：四层沙箱
-├── web_search.py         ← DuckDuckGo 网页搜索
-├── code_exec.py          ← 子进程代码执行 + 双层超时
-├── rag.py                ← FAISS 向量 RAG + pickle 持久化
-├── memory.py             ← 对话记忆 + 滑动窗口
+├── web_search.py         ← Bing RSS 网页搜索（无 API Key）
+├── code_exec.py          ← 代码执行：子进程 + Docker 容器沙箱（禁网/限资源）
+├── rag.py                ← FAISS 向量 RAG + JSON 持久化 + Redis 检索缓存
+├── memory.py             ← 对话记忆 + 滑动窗口 + 持久化回调
+├── db.py                 ← MySQL 连接池 + 建表 + 消息读写（Day 56）
+├── redis_cache.py        ← Redis 缓存封装（TTL + 自动降级）
 ├── config.py             ← 统一配置管理
 ├── logger.py             ← 日志系统：命名树 + 轮转文件
 ├── fraud_rules.py        ← 12 条诈骗规则 + check_fraud_risk
 ├── fraud_pipeline.py     ← 防骗流水线（多 Agent 协作入口）
 ├── price_compare.py      ← 二手比价（RAG 市场价 + 偏离计算）
 ├── eval.py               ← 自动化评测脚本
+├── eval_compare.py       ← 多 Provider 对比评测（ollama vs deepseek）
 ├── eval_dataset.py       ← 110 条标注测试用例
 ├── seed_rag.py           ← 知识库构建脚本（灌入项目文档）
 ├── Dockerfile            ← 容器化构建
-├── docker-compose.yml    ← 一键编排
+├── docker-compose.yml    ← 一键编排（含 MySQL 8 + Redis 7）
 ├── requirements.txt      ← Python 依赖
-└── tests/                ← pytest 单元测试（313 tests，真实 LLM 用例标 @slow）
+├── .github/workflows/ci.yml  ← CI：push 自动跑 ruff + black + pytest
+└── tests/                ← pytest 单元测试（真实 LLM/DB 用例标 @slow）
 ```
 
 ---
@@ -236,6 +240,39 @@ Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。
 - `web_search` 响应大小上限、`tools` 线程池 atexit 回收
 - 新增 `.env.example` 配置模板
 - 真实 LLM 集成测试统一标记 `@slow`，默认 pytest 不触发真实调用
+
+---
+
+## 生产级增强（Day 56+：MySQL / Redis / Docker 沙箱 / 多模型评测 / CI）
+
+从"教学级"迈向"生产级"的增强，每个都有配套测试 + 面试能讲深度。
+
+### MySQL 对话持久化
+- 对话记忆落 MySQL（`db.py`）：手写连接池 + 建表 + 消息读写，服务重启对话不丢
+- 原生 SQL 而非 ORM——能讲清建表/连接池/事务，符合"从零手写"定位
+- 默认 `MEMORY_STORAGE=memory` 纯内存；`mysql` 模式自动恢复会话，连不上自动降级
+- `docker compose up -d mysql` 一键起 MySQL 8
+
+### Redis 缓存
+- RAG 检索结果缓存（`redis_cache.py`）：同 query 在 TTL 内直接命中，跳过编码+检索
+- Cache-Aside 模式 + 自动降级：Redis 挂了返回 None，调用方回源，功能不受影响
+- 只缓存非空结果，避免"查无此物"在 TTL 内残留
+
+### Docker 代码沙箱
+- `execute_code` 支持 `sandbox`：subprocess / docker / auto
+- 容器隔离：`--network=none`（禁网）+ `--memory=128m` + `--cpus=0.5` + `--pids-limit=50` + `--rm`
+- 从"崩溃隔离"升级为"权限隔离"——恶意代码无法外传数据
+
+### 多 Provider 评测
+- `eval_compare.py`：同一套 110 条用例分别跑本地 Ollama 和云端 DeepSeek，产出对比表
+- Agent 支持注入 client + model——模型后端零改动，证明框架对 LLM 解耦
+
+### CI（GitHub Actions）
+- `.github/workflows/ci.yml`：push / PR 自动跑 ruff + black + pytest（排除 @slow）
+- 300+ 测试每次提交自动验证，工程素养可视化
+
+### 面试清单
+- `docs/面试追问清单.md`：9 大模块的高频追问 + 回答要点，面试前过一遍
 
 ---
 

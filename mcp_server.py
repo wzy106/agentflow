@@ -40,7 +40,7 @@ import traceback
 from typing import Any
 
 from logger import get_logger
-from tools import _tools, _schemas, execute
+from tools import _schemas, _tools, execute
 
 logger = get_logger(__name__)
 
@@ -143,15 +143,15 @@ def handle_request(request: dict) -> dict:
             logger.warning("MCP tools/call：未知工具 '%s'，已知：%s", tool_name, known)
             return make_error(request_id, -32602, f"未知工具 '{tool_name}'。可用工具：{known}")
 
-        logger.info("MCP tools/call：%s(%s)", tool_name, json.dumps(arguments, ensure_ascii=False)[:200])
+        logger.info(
+            "MCP tools/call：%s(%s)", tool_name, json.dumps(arguments, ensure_ascii=False)[:200]
+        )
 
         try:
             result = execute(tool_name, **arguments)
             # 确保结果是字符串（MCP 约定工具调用返回 text）
             result_str = str(result)
-            return make_response(request_id, {
-                "content": [{"type": "text", "text": result_str}]
-            })
+            return make_response(request_id, {"content": [{"type": "text", "text": result_str}]})
         except Exception as e:
             logger.error("MCP tools/call 异常：%s\n%s", e, traceback.format_exc())
             return make_error(request_id, -32000, f"工具执行失败：{e}")
@@ -186,7 +186,11 @@ def run_stdio():
             request = json.loads(line)
         except json.JSONDecodeError as e:
             logger.error("MCP 收到非法 JSON：%s", e)
-            error_resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"JSON 解析错误：{e}"}}
+            error_resp = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32700, "message": f"JSON 解析错误：{e}"},
+            }
             sys.stdout.write(json.dumps(error_resp, ensure_ascii=False) + "\n")
             sys.stdout.flush()
             continue
@@ -211,7 +215,7 @@ if __name__ == "__main__":
     print("AgentFlow MCP Server", file=sys.stderr)
     print(f"已注册 {len(_tools)} 个工具：{list(_tools.keys())}", file=sys.stderr)
     print("输入 JSON-RPC 请求（每行一个），Ctrl+C 退出", file=sys.stderr)
-    print("示例：{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}", file=sys.stderr)
+    print('示例：{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}', file=sys.stderr)
     print("-" * 60, file=sys.stderr)
 
     try:

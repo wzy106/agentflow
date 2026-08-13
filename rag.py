@@ -16,12 +16,14 @@ import re
 
 import faiss
 import numpy as np
+
 # 注意：sentence_transformers 不在顶部 import——它连带加载 torch，import 就要
 # 十几秒。延迟到 _load_embedding_model() 里再 import，让"import rag / 启动
 # server / pytest collection"不背这个包袱。（faiss/numpy 本身轻量，放顶部）
-
 from config import config
 from logger import get_logger
+from redis_cache import get as cache_get
+from redis_cache import set as cache_set
 
 logger = get_logger(__name__)
 # __name__ = "rag" → logger 名字 "agent.rag"
@@ -122,6 +124,14 @@ class VectorRAG:
         不相关主题通常 > 1.2。
         """
         self._ensure_loaded()
+
+        # ---- Redis 缓存（Day 56）：同样的 query 在 TTL 内直接命中，跳过编码+检索 ----
+        cache_key = f"rag:{query}:{top_k}:{distance_threshold}"
+        cached = cache_get(cache_key)
+        if cached is not None:
+            logger.debug("RAG 缓存命中：%r", query)
+            return cached
+
         if self.index.ntotal == 0:
             return []
 
@@ -138,6 +148,10 @@ class VectorRAG:
                     continue  # 距离太远——不相关内容，跳过
                 src = self.sources[idx]
                 results.append(f"[来源：{src}] (相关度：{dist})\n{self.chunks[idx]}")
+
+        # 只缓存非空结果——空结果不缓存，避免知识库更新后旧"查无此物"在 TTL 内残留
+        if results:
+            cache_set(cache_key, results)
 
         # DEBUG：检索细节，平时不看，调阈值/查"为什么没搜到"时开 DEBUG 看
         logger.debug("RAG 检索：query=%r，命中 %d/%d 条", query, len(results), k)
@@ -179,7 +193,7 @@ class VectorRAG:
             return
 
         if os.path.exists(meta_path):
-            with open(meta_path, "r", encoding="utf-8") as f:
+            with open(meta_path, encoding="utf-8") as f:
                 meta = json.load(f)
             self.chunks = meta["chunks"]
             self.sources = meta["sources"]
@@ -209,7 +223,10 @@ class VectorRAG:
         self.index = faiss.IndexFlatL2(self.dim)
 
         idx_path = os.path.join(self.data_dir, "faiss.index")
-        for meta_path in (os.path.join(self.data_dir, "meta.json"), os.path.join(self.data_dir, "meta.pkl")):
+        for meta_path in (
+            os.path.join(self.data_dir, "meta.json"),
+            os.path.join(self.data_dir, "meta.pkl"),
+        ):
             if os.path.exists(meta_path):
                 os.remove(meta_path)
         if os.path.exists(idx_path):

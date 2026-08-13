@@ -259,9 +259,7 @@ class TestChatRobustness:
         )
         assert response.status_code == 200
         events = [
-            json.loads(line[6:])
-            for line in response.text.splitlines()
-            if line.startswith("data: ")
+            json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")
         ]
         kinds = [e["type"] for e in events]
         # 有 start 就一定有 done（finally 收尾），且异常被转成 final/error 提示

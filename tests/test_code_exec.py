@@ -90,3 +90,30 @@ class TestExecuteCodeErrors:
     async def test_runtime_error(self):
         result = await execute_code("print(1/0)")
         assert "ZeroDivisionError" in result or "division by zero" in result.lower()
+
+
+class TestExecuteCodeDockerSandbox:
+    """Docker 容器沙箱（Day 56）——需 Docker daemon 运行，标 @slow"""
+
+    @pytest.mark.slow
+    @pytest.mark.asyncio
+    async def test_docker_sandbox_runs_code(self):
+        """容器里正常执行计算（首次会拉 python:3.11-slim 镜像，较慢）"""
+        result = await execute_code("print(6 * 7)", sandbox="docker")
+        assert "42" in result
+
+    @pytest.mark.slow
+    @pytest.mark.asyncio
+    async def test_docker_sandbox_blocks_network(self):
+        """容器沙箱 --network=none：联网请求必须失败（真权限隔离的关键）"""
+        code = (
+            "import urllib.request\n"
+            "try:\n"
+            "    urllib.request.urlopen('https://example.com', timeout=3)\n"
+            "    print('CONNECTED')\n"
+            "except Exception as e:\n"
+            "    print('BLOCKED', type(e).__name__)\n"
+        )
+        result = await execute_code(code, sandbox="docker")
+        assert "CONNECTED" not in result
+        assert "BLOCKED" in result or "错误" in result

@@ -2,10 +2,6 @@
 Day 52：MCP 协议适配层测试
 """
 
-import json
-
-import pytest
-
 from mcp_server import get_mcp_tools, handle_request, oai_to_mcp_schema
 
 
@@ -20,9 +16,7 @@ class TestSchemaConversion:
                 "description": "计算数学表达式",
                 "parameters": {
                     "type": "object",
-                    "properties": {
-                        "expression": {"type": "string", "description": "算式"}
-                    },
+                    "properties": {"expression": {"type": "string", "description": "算式"}},
                     "required": ["expression"],
                 },
             },
@@ -55,7 +49,9 @@ class TestGetMcpTools:
     def test_returns_list(self):
         tools = get_mcp_tools()
         assert isinstance(tools, list)
-        assert len(tools) >= 6  # calculate, web_search, execute_code, search_docs, compare_price, check_fraud_risk
+        assert (
+            len(tools) >= 6
+        )  # calculate, web_search, execute_code, search_docs, compare_price, check_fraud_risk
 
     def test_each_tool_has_required_fields(self):
         tools = get_mcp_tools()
@@ -75,12 +71,14 @@ class TestToolsList:
     """tools/list 方法测试"""
 
     def test_tools_list_response_structure(self):
-        response = handle_request({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/list",
-            "params": {},
-        })
+        response = handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list",
+                "params": {},
+            }
+        )
         assert response["jsonrpc"] == "2.0"
         assert response["id"] == 1
         assert "result" in response
@@ -88,12 +86,14 @@ class TestToolsList:
         assert len(response["result"]["tools"]) >= 6
 
     def test_tools_list_with_null_id(self):
-        response = handle_request({
-            "jsonrpc": "2.0",
-            "id": None,
-            "method": "tools/list",
-            "params": {},
-        })
+        response = handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": None,
+                "method": "tools/list",
+                "params": {},
+            }
+        )
         assert response["jsonrpc"] == "2.0"
         assert response["id"] is None
 
@@ -102,12 +102,14 @@ class TestToolsCall:
     """tools/call 方法测试"""
 
     def test_calculate_tool(self):
-        response = handle_request({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {"name": "calculate", "arguments": {"expression": "1+1"}},
-        })
+        response = handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "calculate", "arguments": {"expression": "1+1"}},
+            }
+        )
         assert response["jsonrpc"] == "2.0"
         assert "result" in response
         content = response["result"]["content"]
@@ -116,37 +118,45 @@ class TestToolsCall:
         assert "2" in content[0]["text"]
 
     def test_fraud_check_tool(self):
-        response = handle_request({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": {
-                "name": "check_fraud_risk",
-                "arguments": {"text": "加微信 xxx123 私聊，先付款后发货"},
-            },
-        })
+        response = handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "check_fraud_risk",
+                    "arguments": {"text": "加微信 xxx123 私聊，先付款后发货"},
+                },
+            }
+        )
         assert response["jsonrpc"] == "2.0"
         result = response["result"]["content"][0]["text"]
-        assert "高风险" in result or "high" in result.lower() or "可疑" in result or "诈骗" in result
+        assert (
+            "高风险" in result or "high" in result.lower() or "可疑" in result or "诈骗" in result
+        )
 
     def test_unknown_tool_error(self):
-        response = handle_request({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": {"name": "nonexistent_tool", "arguments": {}},
-        })
+        response = handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "nonexistent_tool", "arguments": {}},
+            }
+        )
         assert response["jsonrpc"] == "2.0"
         assert "error" in response
         assert response["error"]["code"] == -32602
 
     def test_missing_tool_name(self):
-        response = handle_request({
-            "jsonrpc": "2.0",
-            "id": 5,
-            "method": "tools/call",
-            "params": {"arguments": {}},
-        })
+        response = handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"arguments": {}},
+            }
+        )
         assert "error" in response
         assert response["error"]["code"] == -32602
 
@@ -155,22 +165,26 @@ class TestUnknownMethod:
     """未知方法错误处理"""
 
     def test_unknown_method_error(self):
-        response = handle_request({
-            "jsonrpc": "2.0",
-            "id": 6,
-            "method": "some/unknown/method",
-            "params": {},
-        })
+        response = handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "some/unknown/method",
+                "params": {},
+            }
+        )
         assert response["jsonrpc"] == "2.0"
         assert "error" in response
         assert response["error"]["code"] == -32601
 
     def test_missing_method_error(self):
-        response = handle_request({
-            "jsonrpc": "2.0",
-            "id": 7,
-            "params": {},
-        })
+        response = handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "params": {},
+            }
+        )
         assert "error" in response
         assert response["error"]["code"] == -32600
 
@@ -182,7 +196,12 @@ class TestJsonRpcCompliance:
         """所有响应必须包含 jsonrpc: "2.0" """
         test_cases = [
             {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
-            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "calculate", "arguments": {"expression": "1+1"}}},
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "calculate", "arguments": {"expression": "1+1"}},
+            },
             {"jsonrpc": "2.0", "id": 3, "method": "unknown_method", "params": {}},
         ]
         for req in test_cases:
@@ -193,12 +212,14 @@ class TestJsonRpcCompliance:
         """响应 id 必须匹配请求 id"""
         test_ids = [1, "abc", None, 42]
         for req_id in test_ids:
-            resp = handle_request({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "method": "tools/list",
-                "params": {},
-            })
+            resp = handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/list",
+                    "params": {},
+                }
+            )
             assert resp["id"] == req_id
 
 
@@ -208,12 +229,14 @@ class TestIntegration:
     def test_list_then_call_flow(self):
         """先列出工具，再调用其中一个"""
         # Step 1: 列出工具
-        list_resp = handle_request({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/list",
-            "params": {},
-        })
+        list_resp = handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list",
+                "params": {},
+            }
+        )
         tools = list_resp["result"]["tools"]
         assert len(tools) >= 6
 
@@ -227,24 +250,28 @@ class TestIntegration:
         assert "expression" in calc_schema["inputSchema"]["properties"]
 
         # Step 3: 调用它
-        call_resp = handle_request({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {"name": "calculate", "arguments": {"expression": "3*4"}},
-        })
+        call_resp = handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "calculate", "arguments": {"expression": "3*4"}},
+            }
+        )
         assert "12" in call_resp["result"]["content"][0]["text"]
 
     def test_all_registered_tools_listed(self):
         """所有注册的工具都应该在 tools/list 中出现"""
         from tools import _tools as registered_tools
 
-        resp = handle_request({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/list",
-            "params": {},
-        })
+        resp = handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list",
+                "params": {},
+            }
+        )
         listed_names = {t["name"] for t in resp["result"]["tools"]}
 
         for name in registered_tools:

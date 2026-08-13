@@ -12,7 +12,7 @@ from rag import rag
 
 DATA_FILE = "data/market_prices.txt"
 
-with open(DATA_FILE, "r", encoding="utf-8") as f:
+with open(DATA_FILE, encoding="utf-8") as f:
     text = f.read()
 
 count = rag.ingest(text, source="市场价格数据库")

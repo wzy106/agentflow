@@ -2,8 +2,6 @@
 price_compare.py 单元测试 —— 比价逻辑 + 偏离预警
 """
 
-import pytest
-
 
 class TestExtractMarketPrice:
     """_extract_market_price() 正则提取"""

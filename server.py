@@ -48,6 +48,31 @@ _sessions = {}  # session_id -> (ConversationMemory, last_active_ts)
 _MAX_SESSIONS = 100
 
 
+def _build_memory(sid: str) -> ConversationMemory:
+    """构造会话记忆。
+
+    memory 模式：直接新建空记忆（纯内存，重启丢失）。
+    mysql 模式（Day 56）：从库恢复历史消息 + 挂持久化回调（新消息同步落库）。
+    库里恢复失败时降级为内存记忆，不拖垮对话。
+    """
+    if config.memory_storage == "mysql":
+        try:
+            from db import init_db, load_messages, save_message
+
+            init_db()
+            mem = ConversationMemory(
+                system_prompt=config.system_prompt,
+                persist=save_message,
+                session_id=sid,
+            )
+            for msg in load_messages(sid):
+                mem.messages.append(msg)
+            return mem
+        except Exception as e:
+            logger.warning("MySQL 加载会话 %s 失败，降级为内存记忆：%s", sid, e)
+    return ConversationMemory(system_prompt=config.system_prompt)
+
+
 def get_session_memory(session_id: str = "") -> ConversationMemory:
     """按会话返回独立的对话记忆——不同用户/会话互不串号。"""
     sid = session_id or "default"
@@ -57,7 +82,7 @@ def get_session_memory(session_id: str = "") -> ConversationMemory:
             # 淘汰最久未访问的会话
             oldest = min(_sessions, key=lambda k: _sessions[k][1])
             del _sessions[oldest]
-        _sessions[sid] = (ConversationMemory(system_prompt=config.system_prompt), time.time())
+        _sessions[sid] = (_build_memory(sid), time.time())
         return _sessions[sid][0]
     _sessions[sid] = (entry[0], time.time())  # 刷新最近活跃时间
     return entry[0]
@@ -704,7 +729,9 @@ async def chat_endpoint(request: Request):
                     try:
                         args = json.loads(tc["function"]["arguments"])
                     except (json.JSONDecodeError, TypeError):
-                        logger.warning("工具 %s 参数解析失败：%s", name, tc["function"]["arguments"])
+                        logger.warning(
+                            "工具 %s 参数解析失败：%s", name, tc["function"]["arguments"]
+                        )
                         result = f"工具参数解析失败：{tc['function']['arguments']}"
                     else:
                         # 在独立线程里执行工具——事件循环线程里不能 asyncio.run()
@@ -728,9 +755,7 @@ async def chat_endpoint(request: Request):
             )
         except Exception as e:
             logger.error("SSE 流异常：%s", e)
-            yield "data: {}\n\n".format(
-                json.dumps({"type": "final", "content": f"处理中断：{e}"})
-            )
+            yield "data: {}\n\n".format(json.dumps({"type": "final", "content": f"处理中断：{e}"}))
         finally:
             # 无论成功/失败都补一个 done——前端靠它解锁输入框
             yield "data: {}\n\n".format(json.dumps({"type": "done"}))

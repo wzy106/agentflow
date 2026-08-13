@@ -27,6 +27,11 @@ import sys
 # 资源限制，这里只是限制返回给 LLM 的内容大小，防止结果无限膨胀。
 _MAX_OUTPUT_CHARS = 20_000
 
+# ====== Docker 沙箱配置（Day 56）：容器级权限隔离 ======
+_DOCKER_IMAGE = "python:3.11-slim"  # 轻量 Python 镜像，无宿主文件系统/环境变量
+_PREAMBLE = "import math, json, re, itertools, collections\n"  # 前导 import，两种沙箱共用
+_docker_available = None  # docker 可用性缓存：None=未检测 / True / False
+
 # sys = Python 自带的系统信息模块。
 # 本文件只用 sys.executable —— 当前 Python 解释器的完整路径。
 # 例如你的电脑："D:\dev\python\python.exe"
@@ -35,34 +40,38 @@ _MAX_OUTPUT_CHARS = 20_000
 # 课程归属：Python 程序设计 → 大一
 
 
-async def execute_code(code: str, timeout: int = 10) -> str:
-    # ^^^^^              ^^^^         ^^^^^         ^^
-    # async def = 异步函数  参数: 代码   参数: 超时秒数   -> 返回字符串
-    # 可以"暂停"去          : str = 字符串  : int = 整数
-    # 处理别的请求                        = 10 = 默认值
-    #
-    # async def 和 def 的区别：
-    #   def f():     → 直接返回值，中间不能停
-    #   async def f(): → 返回"协程对象"，里面可以用 await 暂停
+async def execute_code(code: str, timeout: int = 10, sandbox: str = "auto") -> str:
+    # ^^^^^              ^^^^         ^^^^^         ^^^^
+    # async def = 异步函数  参数: 代码   参数: 超时秒数   参数: 沙箱模式
+    # 可以"暂停"去          : str = 字符串  : int = 整数    : str = auto/subprocess/docker
+    # 处理别的请求                        = 10 = 默认值    = auto（有 docker 用 docker）
 
-    """在隔离的子进程中执行 Python 代码，返回输出"""
+    """执行 Python 代码并返回输出。
+
+    sandbox 三种模式（Day 56）：
+      subprocess   → 本机子进程（sys.executable -c）——崩溃隔离，无权限隔离
+      docker       → Docker 容器：禁网 + 限内存/CPU/进程数 + 用完即弃——真权限隔离
+      auto（默认） → 检测到 docker 则用容器，否则回退子进程（测试/无 docker 环境）
+    """
 
     if not code.strip():
         return "错误：代码为空"
 
-    # ====== Preamble（前导 import） ======
-    # 用户的代码前面自动拼接常用库的 import。
-    # 为什么不在 code_exec.py 开头 import？
-    # → 子进程是完全独立的 Python 解释器，看不到主进程 import 了什么。
-    #   你在主进程 import math ≠ 子进程也有 math，必须子进程自己 import。
-    #   就像你和你室友——你电脑装了软件，他电脑不会自动也有。
-    preamble = "import math, json, re, itertools, collections\n"
-    # math       → 数学函数
-    # json       → JSON 解析
-    # re         → 正则表达式
-    # itertools  → 迭代工具
-    # collections→ 高级数据结构
+    if sandbox == "docker":
+        return await _run_docker(code, timeout)
+    if sandbox == "auto" and _check_docker():
+        return await _run_docker(code, timeout)
+    return await _run_subprocess(code, timeout)
 
+
+async def _run_subprocess(code: str, timeout: int) -> str:
+    """本机子进程执行——进程隔离（崩溃不影响主进程），但无权限隔离。
+
+    为什么 preamble 不在 code_exec.py 开头 import？
+    → 子进程是完全独立的 Python 解释器，看不到主进程 import 了什么。
+      你在主进程 import math ≠ 子进程也有 math，必须子进程自己 import。
+      就像你和你室友——你电脑装了软件，他电脑不会自动也有。
+    """
     proc = None  # 预声明：超时分支里要 kill 它（可能还没创建）
 
     try:
@@ -78,7 +87,7 @@ async def execute_code(code: str, timeout: int = 10) -> str:
                 # ② 运行方式：-c = 执行字符串而不是文件
                 "-c",
                 # ③ 执行的代码：preamble（import）+ AI 写的代码
-                preamble + code,
+                _PREAMBLE + code,
                 # ④ 标准输出：捕获 print() 出来的内容
                 stdout=asyncio.subprocess.PIPE,
                 # PIPE = 管道，把子进程的输出引导到主进程的变量里
@@ -107,22 +116,7 @@ async def execute_code(code: str, timeout: int = 10) -> str:
         err = stderr.decode("utf-8", errors="replace").strip()
         # 错误输出做相同处理
 
-        # ====== 输出截断 ======
-        # 防止 AI 写 print("x"*10**9) 这类海量输出把结果刷爆，限制返回内容长度
-        if len(out) > _MAX_OUTPUT_CHARS:
-            out = out[:_MAX_OUTPUT_CHARS] + f"\n...(输出过长，已截断，仅保留前 {_MAX_OUTPUT_CHARS} 字符)"
-        if len(err) > _MAX_OUTPUT_CHARS:
-            err = err[:_MAX_OUTPUT_CHARS] + f"\n...(错误输出过长，已截断，仅保留前 {_MAX_OUTPUT_CHARS} 字符)"
-
-        # ====== 返回结果 ======
-        if err:
-            # 有错误输出 → 把错误和标准输出都展示
-            return f"错误输出:\n{err}\n\n标准输出:\n{out}"
-
-        return out or "(无输出)"
-        # out or "(无输出)"：Python 的短路逻辑
-        #   out = "5050"    → 真 → 返回 "5050"
-        #   out = ""        → 假 → 返回 "(无输出)"
+        return _format_output(out, err)
 
     except asyncio.TimeoutError:
         # 第一层或第二层 wait_for 超时了
@@ -140,6 +134,102 @@ async def execute_code(code: str, timeout: int = 10) -> str:
     except Exception as e:
         # 兜底——其他所有想不到的错误
         return f"错误：{e}"
+
+
+async def _run_docker(code: str, timeout: int) -> str:
+    """Docker 容器执行——真正的权限隔离（Day 56）。
+
+    docker run 安全参数：
+      --network=none  → 容器无法联网（禁外呼/数据外传）
+      --memory=128m   → 内存上限（防 print("x"*10**9) 撑爆）
+      --cpus=0.5      → CPU 配额（防死循环占满所有核）
+      --pids-limit=50 → 进程数上限（防 fork 炸弹）
+      --rm            → 运行完即删容器（不留垃圾）
+      固定镜像        → 无宿主文件系统、无宿主环境变量，天然隔离
+    """
+    cmd = [
+        "docker",
+        "run",
+        "--rm",
+        "--network=none",
+        "--memory=128m",
+        "--cpus=0.5",
+        "--pids-limit=50",
+        "-i",
+        _DOCKER_IMAGE,
+        "python",
+        "-c",
+        _PREAMBLE + code,
+    ]
+    proc = None
+    try:
+        proc = await asyncio.wait_for(
+            asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                stdin=asyncio.subprocess.DEVNULL,  # 不喂 stdin，防卡死等输入
+            ),
+            timeout=5,  # 首次拉镜像可能慢；已有镜像后很快
+        )
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        out = stdout.decode("utf-8", errors="replace").strip()
+        err = stderr.decode("utf-8", errors="replace").strip()
+        return _format_output(out, err)
+    except asyncio.TimeoutError:
+        if proc is not None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+        return f"错误：代码执行超时（>{timeout}秒）"
+    except Exception as e:
+        return f"错误：{e}"
+
+
+def _format_output(out: str, err: str) -> str:
+    """统一输出格式：截断 + 错误优先展示（两种沙箱共用）"""
+    # ====== 输出截断 ======
+    # 防止 AI 写 print("x"*10**9) 这类海量输出把结果刷爆，限制返回内容长度
+    if len(out) > _MAX_OUTPUT_CHARS:
+        out = (
+            out[:_MAX_OUTPUT_CHARS] + f"\n...(输出过长，已截断，仅保留前 {_MAX_OUTPUT_CHARS} 字符)"
+        )
+    if len(err) > _MAX_OUTPUT_CHARS:
+        err = (
+            err[:_MAX_OUTPUT_CHARS]
+            + f"\n...(错误输出过长，已截断，仅保留前 {_MAX_OUTPUT_CHARS} 字符)"
+        )
+
+    # ====== 返回结果 ======
+    if err:
+        # 有错误输出 → 把错误和标准输出都展示
+        return f"错误输出:\n{err}\n\n标准输出:\n{out}"
+    return out or "(无输出)"
+    # out or "(无输出)"：Python 的短路逻辑
+    #   out = "5050"    → 真 → 返回 "5050"
+    #   out = ""        → 假 → 返回 "(无输出)"
+
+
+def _check_docker() -> bool:
+    """检测 docker 是否可用（命令存在 + daemon 活着）。结果缓存，不重复探测。"""
+    global _docker_available
+    if _docker_available is not None:
+        return _docker_available
+    try:
+        import subprocess
+
+        r = subprocess.run(
+            ["docker", "version", "--format", "{{.Server.Version}}"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        _docker_available = r.returncode == 0 and bool(r.stdout.strip())
+    except Exception:
+        _docker_available = False
+    return _docker_available
 
 
 # ====== Q&A 问答笔记 ======

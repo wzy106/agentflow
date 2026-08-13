@@ -46,11 +46,14 @@ class Agent:
         max_tokens=None,
         enable_guard=None,
         client=None,
+        model=None,
     ):
         self.name = name
         self.logger = get_logger(f"agent.{name}")
         # 不传 client 时复用模块级共享 client（单连接池），测试可注入 mock
         self.client = client or _shared_client
+        # 不传 model 时用 config 主模型（默认场景）；eval_compare 切换 provider 时注入
+        self.model = model or config.primary_model
         self.memory = ConversationMemory(system_prompt=system_prompt or config.system_prompt)
         self.allowed_tools = allowed_tools
         self.temperature = temperature if temperature is not None else config.temperature
@@ -60,7 +63,7 @@ class Agent:
 
     def call_llm(self, messages, tools=None):
         """调用 LLM——主模型失败时自动降级到备用模型"""
-        models = [config.primary_model, config.backup_model]
+        models = [self.model, config.backup_model]
         for model_name in models:
             try:
                 kwargs = {

@@ -31,8 +31,13 @@ from eval_dataset import DATASET, RISKY_FRAUD_IDS  # noqa: E402
 # ============================================================================
 
 
-def get_agent_for_case(case: dict) -> Agent:
-    """根据测试用例类别创建合适的 Agent 实例"""
+def get_agent_for_case(case: dict, client=None, model=None) -> Agent:
+    """根据测试用例类别创建合适的 Agent 实例。
+
+    client: 可注入外部 LLM client（Day 56 eval_compare.py 用它在同一次评测里
+            切换 ollama / deepseek 等 provider）。默认 None = 共享 client。
+    model: 可指定该 provider 用的模型名（配 client 一起用）。
+    """
     category = case["category"]
     tool_name = case["expected_tool"]
 
@@ -42,6 +47,8 @@ def get_agent_for_case(case: dict) -> Agent:
             allowed_tools=["calculate"],
             system_prompt="你是数学计算助手。遇到任何计算需求必须使用 calculate 工具，不要心算。用中文回答。",
             temperature=0.0,
+            client=client,
+            model=model,
         )
     elif category == "rag":
         return Agent(
@@ -49,6 +56,8 @@ def get_agent_for_case(case: dict) -> Agent:
             allowed_tools=["search_docs"],
             system_prompt="你是知识检索助手。遇到问题先从知识库用 search_docs 搜索，基于搜索结果回答。用中文回答。",
             temperature=0.0,
+            client=client,
+            model=model,
         )
     elif category == "conversation":
         return Agent(
@@ -56,6 +65,8 @@ def get_agent_for_case(case: dict) -> Agent:
             allowed_tools=[],  # 不给工具——验证 Agent 不会乱调
             system_prompt="你是智能聊天助手。直接回答用户的问题，不需要调用任何工具。用中文回答。",
             temperature=0.7,
+            client=client,
+            model=model,
         )
     elif category == "fraud":
         return Agent(
@@ -66,9 +77,11 @@ def get_agent_for_case(case: dict) -> Agent:
                 "必须先使用 check_fraud_risk 工具扫描，再结合扫描结果给出判断。用中文回答。"
             ),
             temperature=0.0,
+            client=client,
+            model=model,
         )
     else:
-        return Agent(name=f"eval-{case['id']}", temperature=0.0)
+        return Agent(name=f"eval-{case['id']}", temperature=0.0, client=client, model=model)
 
 
 def extract_tool_calls(agent: Agent) -> list[str]:
@@ -89,9 +102,12 @@ def check_keywords(response: str, keywords: list[str]) -> tuple[bool, list[str]]
     return len(hit) == len(keywords), hit
 
 
-def run_one(case: dict, verbose: bool = False) -> dict:
-    """跑单个测试用例，返回评测结果"""
-    agent = get_agent_for_case(case)
+def run_one(case: dict, verbose: bool = False, client=None, model=None) -> dict:
+    """跑单个测试用例，返回评测结果。
+
+    client/model: 可注入外部 LLM client + 模型名（eval_compare.py 切换 provider 用）。
+    """
+    agent = get_agent_for_case(case, client, model)
     expected_tools = case["expected_tool"] or []
 
     start = time.perf_counter()

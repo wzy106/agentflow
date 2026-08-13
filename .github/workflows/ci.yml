@@ -1,0 +1,46 @@
+# ====== CI：push / PR 自动跑 规范检查 + 单元测试 ======
+# 触发：push 到 master、任何 PR
+# 内容：ruff 静态检查 + black 格式检查 + pytest（排除 @slow 的真实 LLM/DB 集成测试）
+#
+# 为什么不跑 @slow 测试？
+#   → 它们依赖本地 Ollama / DeepSeek key / MySQL / Redis / Docker daemon，
+#     CI 沙箱里都没有。真实 LLM 集成测试留给本地手动跑。
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    env:
+      # test_server 的"无 token 返回 401"测试依赖非空 API_AUTH_KEY（CI 无 .env）
+      API_AUTH_KEY: ci-test-key
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      # RAG 测试要加载 bge-small-zh embedding 模型（~100MB），缓存到 CI，避免每次重下
+      - name: Cache HuggingFace models
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-${{ runner.os }}-bge-small-zh
+
+      - name: Lint with ruff
+        run: ruff check .
+
+      - name: Format check with black
+        run: black --check .
+
+      - name: Run unit tests (exclude slow LLM/DB integration)
+        run: python -m pytest tests/ -q -k "not slow"

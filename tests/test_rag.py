@@ -171,12 +171,10 @@ class TestVectorRAGPersistence:
 
         from rag import rag
 
-        rag.ingest(
-            "AgentFlow 是福州大学学生开发的 AI Agent 框架，支持多种工具调用功能。", "测试"
-        )
+        rag.ingest("AgentFlow 是福州大学学生开发的 AI Agent 框架，支持多种工具调用功能。", "测试")
         meta_path = os.path.join(rag.data_dir, "meta.json")
         assert os.path.exists(meta_path)
-        with open(meta_path, "r", encoding="utf-8") as f:
+        with open(meta_path, encoding="utf-8") as f:
             meta = json.load(f)
         assert "chunks" in meta and "sources" in meta
         assert len(meta["chunks"]) == len(meta["sources"]) > 0
@@ -187,9 +185,7 @@ class TestVectorRAGPersistence:
 
         from rag import rag
 
-        rag.ingest(
-            "AgentFlow 支持计算搜索和代码执行三大核心功能模块供用户使用。", "测试"
-        )
+        rag.ingest("AgentFlow 支持计算搜索和代码执行三大核心功能模块供用户使用。", "测试")
         assert not os.path.exists(os.path.join(rag.data_dir, "meta.pkl"))
 
     def test_load_migrates_legacy_pickle(self, tmp_path):

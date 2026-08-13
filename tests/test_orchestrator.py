@@ -156,9 +156,6 @@ class TestAgentIsolation:
 
         factory = AgentFactory()
         agent = factory.get("search")
-        from tools import get_all_schemas
-
-        all_tool_names = {s["function"]["name"] for s in get_all_schemas()}
         allowed = set(agent.allowed_tools)
         # search Agent 只能访问 web_search 和 search_docs
         assert allowed == {"web_search", "search_docs"}
