@@ -3,6 +3,8 @@ __pycache__/
 *.pyc
 data/
 logs/
+# 个人学习资料（八股速通/学习路线/面试笔记/复盘等）——只留本地，不进 git
+docs/
 .claude/
 .vscode/
 GitHub使用指南.md
