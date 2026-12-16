@@ -26,7 +26,14 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Str
 # JSONResponse           → 返回 JSON 格式响应（如 401 认证失败）
 import metrics
 from agent import react_stream, shared_client
-from auth import RedisRateLimiter, auth_enabled, authenticate, current_user_var, load_tokens
+from auth import (
+    RedisRateLimiter,
+    auth_enabled,
+    authenticate,
+    current_user_var,
+    load_tokens,
+    resolve_client_ip,
+)
 from config import config
 from feedback import ALLOWED_FEEDBACK, save_feedback
 from fraud_pipeline import assess_listing_stream
@@ -68,6 +75,52 @@ _GUARD_STATE_TTL = 86400
 def _scoped_sid(session_id: str = "") -> str:
     """会话键带用户维度——不同用户即便填同一个 session_id 也互相隔离、互不可见"""
     return f"{current_user_var.get()}:{session_id or 'default'}"
+
+
+# /metrics 的 path 标签只允许有限取值（固定路由），防止陌生人请求随机 URL
+# 制造无限多 label 组合（时间序列基数爆炸 → 内存越吃越多）
+_METRIC_PATH_FALLBACKS = frozenset(
+    {
+        "/",
+        "/docs",
+        "/openapi.json",
+        "/health",
+        "/chat",
+        "/chat/history",
+        "/orchestrate",
+        "/fraud/check",
+        "/fraud/feedback",
+        "/rag/upload",
+        "/rag/search",
+        "/me",
+        "/metrics",
+    }
+)
+
+
+def _metric_path(request: Request) -> str:
+    """指标用的 path 标签：优先路由模板（如 /items/{id}），否则白名单匹配，都不中归并为 <unmatched>。"""
+    route = request.scope.get("route")
+    if route is not None:
+        return getattr(route, "path", "<unmatched>")
+    raw = request.url.path
+    return raw if raw in _METRIC_PATH_FALLBACKS else "<unmatched>"
+
+
+def _client_ip(request: Request) -> str:
+    """客户端 IP：仅在显式 TRUST_PROXY_HEADERS=true 时才采信 X-Forwarded-For。"""
+    peer = request.client.host if request.client else "unknown"
+    return resolve_client_ip(
+        request.headers.get("x-forwarded-for"), peer, config.trust_proxy_headers
+    )
+
+
+def _web_allowed_tools() -> list[str] | None:
+    """Web /chat 的默认工具白名单（WEB_ALLOWED_TOOLS，留空 = 全部工具）。"""
+    raw = (config.web_allowed_tools or "").strip()
+    if not raw:
+        return None
+    return [tool.strip() for tool in raw.split(",") if tool.strip()]
 
 
 def _get_session_lock(sid: str) -> asyncio.Lock:
@@ -367,13 +420,13 @@ async def auth_middleware(request: Request, call_next):
         user = authenticate(auth)
         if user is None:
             # 带错密钥来敲门——短时间大量 401 就是有人在暴力试探，日志留档
-            client_host = request.client.host if request.client else "unknown"
+            client_host = _client_ip(request)
             metrics.inc("agentflow_auth_failures_total")
             logger.warning("认证失败：%s 访问 %s（401）", client_host, path)
             return JSONResponse({"ok": False, "error": "无效的 API Key"}, status_code=401)
 
     # ---- 2. 限流：按用户维度（未启用认证时按客户端 IP）----
-    client_host = request.client.host if request.client else "unknown"
+    client_host = _client_ip(request)
     rate_key = user if user != "anonymous" else f"anon:{client_host}"
     _rate_limiter.limit = config.rate_limit_per_minute  # 运行时读取配置（测试/调整即时生效）
     if not _rate_limiter.allow(rate_key):
@@ -414,32 +467,34 @@ async def log_middleware(request: Request, call_next):
         response = await call_next(request)
     except Exception:
         elapsed = (time.perf_counter() - start) * 1000
+        metric_path = _metric_path(request)
         metrics.inc(
             "agentflow_http_requests_total",
-            {"method": request.method, "path": request.url.path, "status": "500"},
+            {"method": request.method, "path": metric_path, "status": "500"},
         )
         metrics.observe(
             "agentflow_http_request_duration_seconds",
             elapsed / 1000,
-            {"method": request.method, "path": request.url.path},
+            {"method": request.method, "path": metric_path},
         )
         logger.exception("%s %s → 未捕获异常（%.1fms）", request.method, request.url.path, elapsed)
         raise
     finally:
         request_id_var.reset(token)
     elapsed = (time.perf_counter() - start) * 1000
+    metric_path = _metric_path(request)
     metrics.inc(
         "agentflow_http_requests_total",
         {
             "method": request.method,
-            "path": request.url.path,
+            "path": metric_path,
             "status": str(response.status_code),
         },
     )
     metrics.observe(
         "agentflow_http_request_duration_seconds",
         elapsed / 1000,
-        {"method": request.method, "path": request.url.path},
+        {"method": request.method, "path": metric_path},
     )
     logger.info(
         "%s %s → %d（%.1fms）", request.method, request.url.path, response.status_code, elapsed
@@ -506,7 +561,7 @@ async def chat_endpoint(request: Request):
                     mem,
                     user_input,
                     name="server",
-                    allowed_tools=None,  # Web 默认 Agent = 全部工具（与工厂 default 蓝图一致）
+                    allowed_tools=_web_allowed_tools(),  # WEB_ALLOWED_TOOLS 白名单；留空=全部工具
                     stream_llm=_stream_llm,
                     enable_guard=config.guard_enabled,
                     input_guard=False,  # 上面已用同一个 session_guard 检查过

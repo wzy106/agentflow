@@ -157,6 +157,17 @@ class Config:
     # 是否启用安全护栏（输入检测 + 输出审核 + 会话追踪）
     guard_enabled = os.getenv("GUARD_ENABLED", "true").lower() in ("true", "1", "yes")
 
+    # ========== 部署安全配置（Day 63） ==========
+    # 是否信任反向代理的 X-Forwarded-For（默认 false：直连时客户端可伪造该头）
+    trust_proxy_headers = os.getenv("TRUST_PROXY_HEADERS", "false").lower() in (
+        "true",
+        "1",
+        "yes",
+    )
+    # Web /chat 默认可用工具白名单（逗号分隔）；留空 = 全部工具（默认 Agent 权限不变）
+    # 公网演示建议去掉 execute_code：calculate,web_search,search_docs,compare_price,check_fraud_risk
+    web_allowed_tools = os.getenv("WEB_ALLOWED_TOOLS", "")
+
 
 # ========== 第 2 步：创建单例，供其他模块导入 ==========
 # 其他模块通过 from config import config 拿到同一个实例。

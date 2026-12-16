@@ -197,6 +197,11 @@ API_AUTH_KEY=换成你自己的强随机串
 # 多用户（可选）：每个 token 对应一个用户，会话/限流按用户隔离
 # API_TOKENS=tok-alice:alice,tok-bob:bob
 # RATE_LIMIT_PER_MINUTE=120
+
+# 部署在 nginx / SLB 后面时：信任反代追加的 X-Forwarded-For（默认 false）
+# TRUST_PROXY_HEADERS=true
+# 公网 Demo 建议去掉 execute_code 工具（留空 = 全部工具，本地/评测不受影响）
+# WEB_ALLOWED_TOOLS=calculate,web_search,search_docs,compare_price,check_fraud_risk
 ```
 
 > 补充：`execute_code` 是**子进程隔离，不是安全沙箱**（进程隔离 ≠ 权限隔离）。对不可信代码做权限隔离需走 Docker / seccomp，生产部署务必容器化。
@@ -314,6 +319,7 @@ Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。
 - **评测归档与回归对比**：`eval.py` / `eval_compare.py` 每次结果落盘 JSON + 索引，自动对比上一次归档指标（准确率 / 命中率 / 耗时 / F1 差值）
 - **多用户令牌 + 限流**：`API_TOKENS=token:用户名,...` 多用户令牌（兼容旧 `API_AUTH_KEY`）；会话键按用户隔离（`user:session_id`，防越权读历史）；每用户滑动窗口限流（`RATE_LIMIT_PER_MINUTE`，默认 120/分钟，超限 429 + Retry-After）；`GET /me` 自检身份
 - **Redis 状态外置 + 可观测**：限流计数迁 Redis ZSET + Lua 原子滑动窗口（失败自动降级内存）；`SessionGuard` 锁定状态经 Redis 跨 worker 共享；`metrics.py` 手写 Prometheus 指标，`GET /metrics`（需鉴权）暴露 HTTP/LLM/工具/RAG 缓存/429/401/SSE 活跃数
+- **部署安全三件**：`/metrics` 的 path 标签用路由模板 + 未知路径归并 `<unmatched>`（防时间序列基数爆炸）；`TRUST_PROXY_HEADERS` 默认关、开启后取 `X-Forwarded-For` 最右合法 IP 并校验（反代后限流仍按真实客户端）；`WEB_ALLOWED_TOOLS` 白名单可给 `/chat` 去掉 `execute_code`（留空=全部工具）
 
 ---
 
@@ -328,7 +334,7 @@ Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。
 | Bing RSS | 网页搜索（标准库直连，无需 API Key） |
 | asyncio | 异步编程 |
 | Docker + docker-compose | 容器化部署 |
-| pytest | 单元测试 (398 tests) |
+| pytest | 单元测试 (406 tests) |
 | black + ruff | 代码规范 |
 
 ---
@@ -341,7 +347,7 @@ Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。
 > - 基于 FAISS 实现向量语义检索 RAG，支持文档上传与持久化
 > - 落地校园二手交易防骗场景：12 条诈骗规则 + 比价预警 + 端到端风险评估
 > - 构建 Agent 评测框架：110 条标注用例，工具准确率 91.1%，欺诈 F1=0.84
-> - 全链路异步架构 + Docker 容器化 + 398 个单元测试 + 日志轮转
+> - 全链路异步架构 + Docker 容器化 + 406 个单元测试 + 日志轮转
 
 ---
 

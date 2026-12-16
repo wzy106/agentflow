@@ -277,3 +277,26 @@ class TestGuardStateExternalization:
 
         # sanity: ScanResult 仅用于提示 guard 状态类型，不做额外断言
         assert ScanResult().blocked is False
+
+
+class TestMetricsCardinality:
+    def test_unmatched_path_collapsed_404(self, client):
+        import metrics
+
+        resp = client.get("/definitely-not-a-real-route-xyz", headers=client.auth_headers)
+        assert resp.status_code == 404
+        text = metrics.render_prometheus()
+        assert 'path="<unmatched>"' in text
+        assert "definitely-not-a-real-route-xyz" not in text
+
+    def test_unmatched_path_collapsed_401(self, client, monkeypatch):
+        import metrics
+        from server import config
+
+        monkeypatch.setattr(config, "api_auth_key", "metrics-key")
+        monkeypatch.setattr(config, "api_tokens", "")
+        resp = client.get("/random-path-abc-123")
+        assert resp.status_code == 401
+        text = metrics.render_prometheus()
+        assert 'path="<unmatched>"' in text
+        assert "random-path-abc-123" not in text

@@ -174,3 +174,50 @@ class TestRateLimit:
         client = _make_client()
         for _ in range(3):
             assert client.get("/health").status_code == 200
+
+
+class TestClientIpAndProxy:
+    def test_resolve_client_ip_ignores_xff_when_not_trusted(self):
+        from auth import resolve_client_ip
+
+        assert resolve_client_ip("1.2.3.4", "10.0.0.1", trust_proxy=False) == "10.0.0.1"
+
+    def test_trusted_proxy_uses_rightmost_valid_ip(self):
+        from auth import resolve_client_ip
+
+        # 最左段可能是客户端伪造的，取反代追加的最右段
+        assert resolve_client_ip("6.6.6.6, 1.2.3.4", "10.0.0.1", trust_proxy=True) == "1.2.3.4"
+        assert resolve_client_ip("not-an-ip", "10.0.0.1", trust_proxy=True) == "10.0.0.1"
+        assert resolve_client_ip(None, "10.0.0.1", trust_proxy=True) == "10.0.0.1"
+
+    def test_trusted_proxy_xff_gives_separate_anon_quota(self, monkeypatch):
+        import server as server_mod
+        from server import config
+
+        monkeypatch.setattr(config, "api_auth_key", "")
+        monkeypatch.setattr(config, "api_tokens", "")
+        monkeypatch.setattr(config, "trust_proxy_headers", True)
+        monkeypatch.setattr(config, "rate_limit_per_minute", 1)
+        server_mod._rate_limiter.reset()
+        client = _make_client()
+
+        h1 = {"X-Forwarded-For": "1.1.1.1"}
+        h2 = {"X-Forwarded-For": "2.2.2.2"}
+        assert client.get("/me", headers=h1).status_code == 200
+        assert client.get("/me", headers=h1).status_code == 429
+        assert client.get("/me", headers=h2).status_code == 200
+
+    def test_untrusted_xff_cannot_evade_anon_quota(self, monkeypatch):
+        import server as server_mod
+        from server import config
+
+        monkeypatch.setattr(config, "api_auth_key", "")
+        monkeypatch.setattr(config, "api_tokens", "")
+        monkeypatch.setattr(config, "trust_proxy_headers", False)
+        monkeypatch.setattr(config, "rate_limit_per_minute", 1)
+        server_mod._rate_limiter.reset()
+        client = _make_client()
+
+        assert client.get("/me", headers={"X-Forwarded-For": "1.1.1.1"}).status_code == 200
+        # 换一个伪造 IP 仍然是同一桶 → 429
+        assert client.get("/me", headers={"X-Forwarded-For": "2.2.2.2"}).status_code == 429

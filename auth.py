@@ -13,6 +13,7 @@
 
 import contextvars
 import hmac
+import ipaddress
 import time
 import uuid
 from collections import deque
@@ -168,3 +169,24 @@ class RedisRateLimiter:
 
     def reset(self) -> None:
         self._memory.reset()
+
+
+def resolve_client_ip(x_forwarded_for: str | None, peer_host: str, trust_proxy: bool) -> str:
+    """解析客户端真实 IP（用于限流 key 与认证失败日志）。
+
+    安全要点：
+      - 仅当显式配置 TRUST_PROXY_HEADERS=true 才采信 X-Forwarded-For；
+        否则直连客户端可以随手伪造该头，每个假 IP 拿一份新限流配额。
+      - 取**最右**一段：可信反代追加时把"它看到的客户端地址"放在末尾，
+        最左段可能是客户端自己塞进去的伪造值。
+      - ipaddress 校验格式，非法值（如 "abc" / 超长串）回退到直连 peer 地址，
+        防止脏头撑大限流器 key 空间。
+    """
+    if trust_proxy and x_forwarded_for:
+        parts = [p.strip() for p in x_forwarded_for.split(",") if p.strip()]
+        if parts:
+            try:
+                return str(ipaddress.ip_address(parts[-1]))
+            except ValueError:
+                pass
+    return peer_host

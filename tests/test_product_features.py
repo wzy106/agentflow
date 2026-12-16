@@ -289,3 +289,37 @@ class TestFraudFeedback:
     def test_feedback_requires_auth(self, client):
         resp = client.post("/fraud/feedback", json={"message": "x", "feedback": "other"})
         assert resp.status_code == 401
+
+
+class TestWebAllowedTools:
+    def test_whitelist_passed_to_react_stream(self, client, monkeypatch):
+        import server as server_mod
+        from server import config
+
+        captured = {}
+
+        async def fake_react_stream(mem, user_input, **kwargs):
+            captured["allowed_tools"] = kwargs.get("allowed_tools")
+            yield {"type": "final", "content": "ok"}
+
+        monkeypatch.setattr(server_mod, "react_stream", fake_react_stream)
+        monkeypatch.setattr(config, "web_allowed_tools", "calculate, web_search")
+        resp = client.post("/chat", json={"message": "1+1"}, headers=client.auth_headers)
+        assert resp.status_code == 200
+        assert captured["allowed_tools"] == ["calculate", "web_search"]
+
+    def test_empty_whitelist_means_all_tools(self, client, monkeypatch):
+        import server as server_mod
+        from server import config
+
+        captured = {}
+
+        async def fake_react_stream(mem, user_input, **kwargs):
+            captured["allowed_tools"] = kwargs.get("allowed_tools")
+            yield {"type": "final", "content": "ok"}
+
+        monkeypatch.setattr(server_mod, "react_stream", fake_react_stream)
+        monkeypatch.setattr(config, "web_allowed_tools", "")
+        resp = client.post("/chat", json={"message": "1+1"}, headers=client.auth_headers)
+        assert resp.status_code == 200
+        assert captured["allowed_tools"] is None
