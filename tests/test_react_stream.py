@@ -97,3 +97,26 @@ class TestReactStream:
         )
         assert called == []
         assert "拦截" in events[-1]["content"]
+
+    @pytest.mark.asyncio
+    async def test_streaming_delta_pii_masked_before_emit(self):
+        """流式 delta 也过输出护栏：手机号跨 chunk 拆分也不泄露到前端事件"""
+
+        async def scripted_llm(messages, tools=None):
+            yield ("delta", "客服电话是13812")
+            yield ("delta", "345678，请工作日联系。")
+            yield (
+                "final",
+                {"content": "客服电话是13812345678，请工作日联系。", "tool_calls": None},
+            )
+
+        mem = ConversationMemory(system_prompt="s")
+        events = await _collect(
+            react_stream(
+                mem, "客服电话是多少", name="test", allowed_tools=[], stream_llm=scripted_llm
+            )
+        )
+        deltas = [e["content"] for e in events if e["type"] == "delta"]
+        assert all("13812" not in d for d in deltas)
+        assert any("[手机号已隐藏]" in d for d in deltas)
+        assert "13812345678" not in events[-1]["content"]

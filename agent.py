@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from openai import OpenAI
 
 from config import config
-from guard import InputGuard, OutputGuard, SessionGuard
+from guard import InputGuard, OutputGuard, SessionGuard, StreamingOutputGuard
 from logger import get_logger
 from memory import ConversationMemory
 from tools import execute, get_schemas_for
@@ -77,14 +77,33 @@ async def react_stream(
 
         tools = get_schemas_for(allowed_tools)
         final_msg = None
+        # 流式输出护栏：delta 先过 PII 脱敏再推给前端（避免先裸奔、final 才覆盖）
+        stream_guard = StreamingOutputGuard() if enable_guard else None
         async for kind, payload in stream_llm(memory.get_messages(), tools):
             if kind == "delta":
-                yield {"type": "delta", "content": payload}
+                if stream_guard is None:
+                    yield {"type": "delta", "content": payload}
+                else:
+                    safe_text, blocked = stream_guard.feed(payload)
+                    if blocked:
+                        yield {"type": "final", "content": "[输出已被安全护栏拦截]"}
+                        return
+                    if safe_text:
+                        yield {"type": "delta", "content": safe_text}
             elif kind == "error":
                 yield {"type": "final", "content": payload}
                 return
             elif kind == "final":
                 final_msg = payload
+
+        # 流结束：吐出缓冲里最后一段（未到句子边界的尾巴）
+        if stream_guard is not None:
+            safe_text, blocked = stream_guard.flush()
+            if blocked:
+                yield {"type": "final", "content": "[输出已被安全护栏拦截]"}
+                return
+            if safe_text:
+                yield {"type": "delta", "content": safe_text}
 
         if final_msg is None:
             yield {"type": "final", "content": "所有模型都无法响应，请稍后再试。"}

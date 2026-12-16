@@ -139,6 +139,23 @@
     }
     .price-line { color: #c0c0e0; margin-top: 4px; }
     .llm-text { white-space: pre-wrap; }
+    /* ====== 防骗结果反馈闭环 ====== */
+    .feedback-area {
+        margin-top: 14px; padding-top: 10px; border-top: 1px dashed #0f3460;
+        display: flex; flex-direction: column; gap: 6px;
+    }
+    .feedback-area .fb-title { color: #a0a0c0; font-size: 12px; }
+    .feedback-area .fb-buttons { display: flex; gap: 8px; flex-wrap: wrap; }
+    .feedback-area button {
+        background: #16213e; color: #a0a0c0; border: 1px solid #0f3460;
+        padding: 5px 10px; border-radius: 6px; cursor: pointer; font-size: 12px;
+    }
+    .feedback-area button:hover { color: #e0a458; border-color: #533483; }
+    .feedback-area input {
+        background: #16213e; border: 1px solid #0f3460; border-radius: 6px;
+        padding: 6px 8px; color: #eee; font-size: 12px; outline: none;
+    }
+    .feedback-area .fb-done { color: #7add9e; font-size: 12px; }
 </style>
 </head>
 <body>
@@ -378,6 +395,8 @@ const fraudResult = document.getElementById('fraud-result');
 const fraudStatus = document.getElementById('fraudStatus');
 const fraudProgress = document.getElementById('fraud-progress');
 let checking = false;
+let lastFraudMessage = '';
+let lastFraudData = null;
 
 const FRAUD_EXAMPLES = [
     'iPhone 14 128GB 9成新，电池健康92%，箱说齐全，无拆无修，走闲鱼平台交易，价格3800元。',
@@ -468,6 +487,49 @@ function renderCard(data) {
     if (data.degraded) {
         fraudResult.appendChild(el('div', 'degraded-note', '已降级：LLM 多 Agent 分析暂不可用，以上为规则引擎与比价的确定性结论。'));
     }
+
+    // 反馈闭环：用户纠错 → 落盘 JSONL → 复核后补进规则/评测集
+    const fb = el('div', 'feedback-area');
+    fb.appendChild(el('div', 'fb-title', '结论不准？点一下帮我们改进：'));
+    const noteInput = document.createElement('input');
+    noteInput.placeholder = '补充说明（可选）';
+    const fbButtons = el('div', 'fb-buttons');
+    const btnFP = el('button', '', '判断有误：其实没风险');
+    const btnFN = el('button', '', '判断有误：其实有风险');
+    btnFP.addEventListener('click', () => submitFraudFeedback('false_positive', fb, noteInput.value.trim()));
+    btnFN.addEventListener('click', () => submitFraudFeedback('false_negative', fb, noteInput.value.trim()));
+    fbButtons.appendChild(btnFP);
+    fbButtons.appendChild(btnFN);
+    fb.appendChild(fbButtons);
+    fb.appendChild(noteInput);
+    fraudResult.appendChild(fb);
+}
+
+async function submitFraudFeedback(feedbackType, fbArea, note) {
+    if (!lastFraudMessage) return;
+    try {
+        const res = await fetch('/fraud/feedback', {
+            method: 'POST',
+            headers: authHeaders(),
+            body: JSON.stringify({
+                message: lastFraudMessage,
+                predicted_level: lastFraudData ? lastFraudData.alert_level : '',
+                feedback: feedbackType,
+                note: note || '',
+            }),
+        });
+        if (res.status === 401) {
+            sessionStorage.removeItem('apiKey');
+            apiKey = '';
+            updateUI();
+            return;
+        }
+        const data = await res.json();
+        if (data.ok) {
+            fbArea.textContent = '';
+            fbArea.appendChild(el('div', 'fb-done', '感谢反馈！我们会复核这条样本并用于改进规则与评测集。'));
+        }
+    } catch (e) { /* 反馈失败不打扰主流程 */ }
 }
 
 async function checkFraud() {
@@ -479,6 +541,8 @@ async function checkFraud() {
     fraudStatus.textContent = '正在分析中...';
     fraudProgress.textContent = '';
     fraudResult.textContent = '正在检查...';
+    lastFraudMessage = text;
+    lastFraudData = null;
 
     try {
         const res = await fetch('/fraud/check', {
@@ -514,6 +578,7 @@ async function checkFraud() {
                         renderProgress(d);
                     } else if (d.type === 'final') {
                         if (d.data) {
+                            lastFraudData = d.data;
                             renderCard(d.data);
                         } else {
                             fraudResult.textContent = d.content;

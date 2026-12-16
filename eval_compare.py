@@ -26,7 +26,14 @@ sys.stdout.reconfigure(errors="replace")
 from openai import OpenAI  # noqa: E402  # 须在 reconfigure 之后 import
 
 from config import config  # noqa: E402
-from eval import compute_metrics, print_report, run_one  # noqa: E402
+from eval import (  # noqa: E402
+    compute_metrics,
+    find_latest_report,
+    format_metric_delta,
+    print_report,
+    run_one,
+    save_report,
+)
 from eval_dataset import DATASET  # noqa: E402
 
 
@@ -116,6 +123,14 @@ def main():
         print(f"\n{'='*70}\n  Provider: {prov['desc']}\n{'='*70}")
         results, metrics, elapsed = run_provider(prov, cases, args.verbose)
         print_report(results, metrics, verbose=args.verbose)
+        # 归档 + 与上次同 provider 同 label 的归档对比
+        label = f"compare-{prov['name']}"
+        prev = find_latest_report(model=prov["model"], label=label)
+        delta_text = format_metric_delta(metrics, prev)
+        if delta_text:
+            print(delta_text)
+        archive_path = save_report(results, metrics, prov["model"], label=label)
+        print(f"  评测结果已归档：{archive_path}")
         rows.append(
             {
                 "name": prov["name"],

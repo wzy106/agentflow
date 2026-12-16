@@ -1,0 +1,68 @@
+"""
+防骗结果反馈闭环 —— 用户纠错落盘 JSONL，人工复核后补充评测集
+================================================================
+用户在防骗卡片上点"判断有误"时，把（原始信息 + 模型结论 + 反馈类型 + 备注）
+追加写入 data/feedback.jsonl。后续可以：
+  1. 定期人工复核这些样本；
+  2. 把确认的误报/漏报补进 eval_dataset.py（增加回归用例）；
+  3. 据此补充 fraud_rules.py 的规则关键词。
+这样评测集就从"静态手写"变成"持续收集改进"的闭环。
+"""
+
+import json
+import threading
+import time
+import uuid
+from pathlib import Path
+
+from logger import get_logger
+
+logger = get_logger(__name__)
+
+# JSONL 落盘路径（data/ 已在 .gitignore 中，不进 git）
+FEEDBACK_PATH = Path(__file__).resolve().parent / "data" / "feedback.jsonl"
+
+# 允许的反馈类型
+ALLOWED_FEEDBACK = {
+    "false_positive",  # 误报：标记有风险，其实正常
+    "false_negative",  # 漏报：标记正常/低风险，其实有风险
+    "other",  # 其他
+}
+_MAX_NOTE_CHARS = 500
+
+_lock = threading.Lock()
+
+
+def save_feedback(payload: dict) -> dict:
+    """追加一条反馈到 JSONL，返回落盘记录（含 id / timestamp）。"""
+    record = {
+        "id": uuid.uuid4().hex[:12],
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "message": str(payload.get("message", ""))[:8000],
+        "predicted_level": str(payload.get("predicted_level", ""))[:32],
+        "feedback": payload.get("feedback", "other"),
+        "note": str(payload.get("note", ""))[:_MAX_NOTE_CHARS],
+    }
+    path = Path(FEEDBACK_PATH)
+    with _lock:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    logger.info("防骗反馈已记录：%s（id=%s）", record["feedback"], record["id"])
+    return record
+
+
+def load_feedback(limit: int = 50) -> list[dict]:
+    """读取最近 limit 条反馈（供复核脚本/统计使用）。"""
+    path = Path(FEEDBACK_PATH)
+    if not path.exists():
+        return []
+    with _lock:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    records = []
+    for line in lines[-limit:]:
+        try:
+            records.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return records

@@ -27,6 +27,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 # JSONResponse           → 返回 JSON 格式响应（如 401 认证失败）
 from agent import react_stream, shared_client
 from config import config
+from feedback import ALLOWED_FEEDBACK, save_feedback
 from fraud_pipeline import assess_listing_stream
 from guard import InputGuard, SessionGuard
 from logger import get_logger, request_id_var
@@ -513,6 +514,32 @@ async def fraud_check_endpoint(request: Request):
         yield _sse({"type": "done"})
 
     return _sse_response(stream())
+
+
+@app.post("/fraud/feedback")
+async def fraud_feedback_endpoint(request: Request):
+    """防骗结果反馈闭环：用户点"判断有误" → 追加写入 data/feedback.jsonl 待复核"""
+    body = await _read_json_object(request)
+    if body is None:
+        return JSONResponse({"ok": False, "error": "请求体必须是合法的 JSON 对象"}, status_code=400)
+    message = body.get("message", "")
+    feedback_type = body.get("feedback", "")
+    if not isinstance(message, str) or not message.strip():
+        return JSONResponse({"ok": False, "error": "反馈缺少原始信息"}, status_code=400)
+    if feedback_type not in ALLOWED_FEEDBACK:
+        return JSONResponse(
+            {"ok": False, "error": f"feedback 必须是 {sorted(ALLOWED_FEEDBACK)} 之一"},
+            status_code=400,
+        )
+    record = save_feedback(
+        {
+            "message": message,
+            "predicted_level": body.get("predicted_level", ""),
+            "feedback": feedback_type,
+            "note": body.get("note", ""),
+        }
+    )
+    return {"ok": True, "id": record["id"]}
 
 
 # ====== RAG 文档上传 ======

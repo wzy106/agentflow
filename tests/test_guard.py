@@ -341,3 +341,53 @@ class TestOutputGuardHardening:
         """更长的纯数字串里不应把其中 11 位当成独立手机号掩掉"""
         result = OutputGuard.scan("订单号 99213812345678901234")
         assert "[手机号已隐藏]" not in result.sanitized
+
+
+class TestStreamingOutputGuard:
+    """流式输出护栏：delta 边生成边脱敏，封住"先裸奔、final 才覆盖"的窗口"""
+
+    def test_pii_split_across_chunks_masked_before_emit(self):
+        from guard import StreamingOutputGuard
+
+        g = StreamingOutputGuard()
+        out1, blocked1 = g.feed("请拨打13812")
+        assert out1 == "" and blocked1 is False  # 半截号码先被扣住，不往外发
+        out2, blocked2 = g.feed("345678。请稍等")
+        assert blocked2 is False
+        assert "[手机号已隐藏]" in out2
+        assert "13812345678" not in out2
+        out3, blocked3 = g.flush()
+        assert blocked3 is False
+        assert out3 == "请稍等"
+
+    def test_harmful_content_blocked_before_any_emit(self):
+        from guard import StreamingOutputGuard
+
+        g = StreamingOutputGuard()
+        out1, b1 = g.feed("这是如何制")
+        assert out1 == "" and b1 is False
+        out2, b2 = g.feed("作炸弹的步骤。")
+        assert b2 is True
+        assert out2 == ""  # 有害内容一个字都不放出去
+
+    def test_plain_text_streams_on_sentence_boundary(self):
+        from guard import StreamingOutputGuard
+
+        g = StreamingOutputGuard()
+        out, blocked = g.feed("你好。世界")
+        assert blocked is False
+        assert out == "你好。"
+        out2, _ = g.flush()
+        assert out2 == "世界"
+
+    def test_long_text_without_boundary_force_flushes_safely(self):
+        from guard import StreamingOutputGuard
+
+        g = StreamingOutputGuard()
+        text = "hello world " * 30
+        out, blocked = g.feed(text)
+        assert blocked is False
+        assert out  # 超过缓冲上限后在词边界强制放行一部分
+        rest, blocked2 = g.flush()
+        assert blocked2 is False
+        assert out + rest == text

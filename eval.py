@@ -17,14 +17,111 @@ Day 45：Agent 自动化评测脚本
 """
 
 import argparse
+import json
+import re
 import sys
 import time
+from pathlib import Path
 
 # Windows GBK 编码安全：遇到无法编码的字符（如 H₂O）直接替换为 ?
 sys.stdout.reconfigure(errors="replace")
 
 from agent import Agent  # noqa: E402  # 须在 reconfigure 之后 import
+from config import config  # noqa: E402
 from eval_dataset import DATASET, RISKY_FRAUD_IDS  # noqa: E402
+
+# 评测归档目录（data/ 已在 .gitignore）：每次评测落一份 JSON + 索引行，
+# 用来做跨版本指标对比（回归了还是进步了，一目了然）
+ARCHIVE_DIR = Path(__file__).resolve().parent / "data" / "eval"
+
+
+def save_report(results: list[dict], metrics: dict, model: str, label: str = "eval") -> str:
+    """把一次评测完整归档：报告 JSON + 追加一行索引，返回报告文件路径。"""
+    directory = Path(ARCHIVE_DIR)
+    directory.mkdir(parents=True, exist_ok=True)
+    ts = time.strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}"
+    safe_model = re.sub(r"[^\w.-]+", "_", model or "unknown")
+    filename = f"{label}_{safe_model}_{ts}.json"
+    path = directory / filename
+    report = {
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "label": label,
+        "model": model,
+        "metrics": metrics,
+        "results": results,
+    }
+    path.write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    index_line = {
+        "timestamp": report["timestamp"],
+        "label": label,
+        "model": model,
+        "file": filename,
+        "total": metrics.get("total"),
+        "tool_accuracy": metrics.get("tool_accuracy"),
+        "keyword_accuracy": metrics.get("keyword_accuracy"),
+        "avg_time": metrics.get("avg_time"),
+        "fraud_f1": metrics.get("fraud_f1"),
+    }
+    with open(directory / "index.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps(index_line, ensure_ascii=False) + "\n")
+    return str(path)
+
+
+def find_latest_report(model: str = None, label: str = None) -> dict | None:
+    """在归档索引里找最近一次匹配 model/label 的报告（读不到返回 None）。"""
+    directory = Path(ARCHIVE_DIR)
+    index = directory / "index.jsonl"
+    if not index.exists():
+        return None
+    latest_file = None
+    for line in index.read_text(encoding="utf-8").splitlines():
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if model is not None and rec.get("model") != model:
+            continue
+        if label is not None and rec.get("label") != label:
+            continue
+        latest_file = rec.get("file")
+    if not latest_file:
+        return None
+    path = directory / latest_file
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return None
+
+
+def format_metric_delta(curr: dict, prev: dict | None) -> str:
+    """当前指标 vs 上次归档指标的差值文本——回归对比一眼看出进退步。"""
+    if not prev or not prev.get("metrics"):
+        return ""
+    pm = prev["metrics"]
+    lines = ["  —— 与上次归档对比 ——"]
+    for key, name, is_pct in [
+        ("tool_accuracy", "工具准确率", True),
+        ("keyword_accuracy", "关键词命中", True),
+        ("avg_time", "平均耗时", False),
+        ("fraud_f1", "欺诈 F1", False),
+    ]:
+        if key not in curr or key not in pm:
+            continue
+        cur_v, prev_v = curr[key], pm[key]
+        if is_pct:
+            delta = (cur_v - prev_v) * 100
+            lines.append(f"  {name}：{cur_v:.1%}（上次 {prev_v:.1%}，{delta:+.1f}pt）")
+        else:
+            unit = "s" if key == "avg_time" else ""
+            delta = cur_v - prev_v
+            lines.append(
+                f"  {name}：{cur_v:.2f}{unit}（上次 {prev_v:.2f}{unit}，{delta:+.2f}{unit}）"
+            )
+    return "\n".join(lines)
+
 
 # ============================================================================
 # 评测核心
@@ -338,6 +435,7 @@ def main():
     parser.add_argument("--category", type=str, help="只跑指定类别")
     parser.add_argument("--verbose", "-v", action="store_true", help="显示失败详情")
     parser.add_argument("--limit", type=int, default=0, help="限制总用例数")
+    parser.add_argument("--no-archive", action="store_true", help="不归档本次评测结果")
     args = parser.parse_args()
 
     # 筛选用例
@@ -387,6 +485,15 @@ def main():
 
     metrics = compute_metrics(results)
     print_report(results, metrics, verbose=args.verbose)
+
+    if not args.no_archive:
+        model = config.primary_model
+        prev = find_latest_report(model=model, label="eval")
+        delta_text = format_metric_delta(metrics, prev)
+        if delta_text:
+            print(delta_text)
+        archive_path = save_report(results, metrics, model, label="eval")
+        print(f"  评测结果已归档：{archive_path}")
 
 
 if __name__ == "__main__":

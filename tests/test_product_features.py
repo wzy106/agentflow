@@ -234,3 +234,52 @@ class TestSSEHeartbeat:
         chunks = asyncio.run(collect())
         assert ": ping\n\n" in chunks
         assert chunks[-1] == "data: x\n\n"
+
+
+class TestFraudFeedback:
+    """反馈闭环：纠错写入 JSONL，供复核后补充评测集"""
+
+    def test_feedback_saved_to_jsonl(self, client, tmp_path, monkeypatch):
+        import feedback
+
+        path = tmp_path / "feedback.jsonl"
+        monkeypatch.setattr(feedback, "FEEDBACK_PATH", path)
+        resp = client.post(
+            "/fraud/feedback",
+            json={
+                "message": "这台手机走闲鱼交易 3800 元",
+                "predicted_level": "high",
+                "feedback": "false_positive",
+                "note": "其实正常商品",
+            },
+            headers=client.auth_headers,
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is True and data["id"]
+
+        lines = path.read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 1
+        rec = json.loads(lines[0])
+        assert rec["feedback"] == "false_positive"
+        assert rec["predicted_level"] == "high"
+        assert rec["note"] == "其实正常商品"
+        assert feedback.load_feedback()[-1]["id"] == data["id"]
+
+    def test_invalid_feedback_type_rejected(self, client):
+        resp = client.post(
+            "/fraud/feedback",
+            json={"message": "x", "feedback": "nope"},
+            headers=client.auth_headers,
+        )
+        assert resp.status_code == 400
+
+    def test_missing_message_rejected(self, client):
+        resp = client.post(
+            "/fraud/feedback", json={"feedback": "other"}, headers=client.auth_headers
+        )
+        assert resp.status_code == 400
+
+    def test_feedback_requires_auth(self, client):
+        resp = client.post("/fraud/feedback", json={"message": "x", "feedback": "other"})
+        assert resp.status_code == 401

@@ -335,6 +335,95 @@ class OutputGuard:
 
 
 # ============================================================
+# 流式输出护栏：边生成边脱敏（堵住 delta 的 PII 泄露窗口）
+# ============================================================
+
+
+class StreamingOutputGuard:
+    """流式输出护栏——在 delta 推给前端之前就完成 PII 脱敏。
+
+    背景：流式回答是 token 逐片推送的；如果只在最终 final 才跑 OutputGuard，
+    模型生成的手机号/银行卡会先以原文流到前端好几秒，最后才被覆盖——
+    这就是"流式 PII 泄露窗口"。
+
+    做法（三级缓冲）：
+      1. feed(chunk) 把增量拼进 pending 缓冲，不立刻外发；
+      2. 攒到"句子边界"（换行/句号/问号/分号等）才把整句交给 OutputGuard
+         扫描后再放行——手机号/身份证/银行卡/邮箱都是连续 token，
+         完整句子内不会被跨 chunk 切坏；
+      3. 句子一直没标点（代码/长串）时，超过 _MAX_BUFFER 强制切一段，
+         但在 ASCII 词边界处下刀并保留 _HOLD_BACK 字符尾巴，
+         避免把数字串从中间劈成两半导致匹配失败；
+      4. flush() 流结束时吐出剩余缓冲（同样过护栏）。
+    命中"有害内容"关键词时返回 blocked=True，调用方必须立刻终止并替换为拦截提示。
+    """
+
+    _SENTENCE_BOUNDARIES = "\n。！？!?；;"
+    _MAX_BUFFER = 240
+    _HOLD_BACK = 64
+    # ASCII 原子字符：数字/邮箱/验证码等 token 的组成部分——切分点不能落在它们中间
+    _ATOM_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@._%+-")
+
+    def __init__(self):
+        self._pending = ""
+
+    def feed(self, chunk: str) -> tuple[str, bool]:
+        """喂入一段 delta，返回 (可安全发给前端的新增文本, 是否命中拦截)。"""
+        if not chunk:
+            return "", False
+        self._pending += chunk
+
+        # 有害内容检测优先：命中就整段丢弃（缓冲里的残余也不放行）
+        if OutputGuard.scan(self._pending).blocked:
+            self._pending = ""
+            return "", True
+
+        cutoff = self._choose_cutoff()
+        if cutoff <= 0:
+            return "", False
+
+        segment = self._pending[:cutoff]
+        self._pending = self._pending[cutoff:]
+        result = OutputGuard.scan(segment)
+        if result.blocked:
+            self._pending = ""
+            return "", True
+        return result.sanitized, False
+
+    def flush(self) -> tuple[str, bool]:
+        """流结束：把剩余缓冲全部放行（同样过护栏）。"""
+        if not self._pending:
+            return "", False
+        segment, self._pending = self._pending, ""
+        result = OutputGuard.scan(segment)
+        if result.blocked:
+            return "", True
+        return result.sanitized, False
+
+    def _choose_cutoff(self) -> int:
+        """决定本次放行到哪个位置（返回 0 表示继续攒缓冲）。"""
+        # 1. 优先在最后一个句子边界处切
+        last_boundary = -1
+        for i, ch in enumerate(self._pending):
+            if ch in self._SENTENCE_BOUNDARIES:
+                last_boundary = i
+        if last_boundary >= 0:
+            return last_boundary + 1
+
+        # 2. 长句无标点 → 强制切，留尾巴并避开 ASCII 原子中间
+        if len(self._pending) <= self._MAX_BUFFER:
+            return 0
+        cutoff = len(self._pending) - self._HOLD_BACK
+        while (
+            cutoff > 0
+            and self._pending[cutoff - 1] in self._ATOM_CHARS
+            and self._pending[cutoff] in self._ATOM_CHARS
+        ):
+            cutoff -= 1
+        return cutoff
+
+
+# ============================================================
 # 会话护栏：越狱尝试追踪 + 速率控制
 # ============================================================
 
