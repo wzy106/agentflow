@@ -1,0 +1,50 @@
+# AgentFlow 告警规则（Prometheus rule files）
+groups:
+  - name: agentflow
+    rules:
+      # LLM 调用失败率 > 20%（主备模型都挂/上游抖动）
+      - alert: AgentFlowHighLLMFailureRate
+        expr: |
+          sum(rate(agentflow_llm_requests_total{outcome="failure"}[5m]))
+          /
+          clamp_min(sum(rate(agentflow_llm_requests_total[5m])), 0.001)
+          > 0.2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "AgentFlow LLM 失败率超过 20%"
+          description: "过去 5 分钟 LLM 调用失败率 {{ $value | humanizePercentage }}，检查模型服务/API Key/网络"
+
+      # 429 限流速率暴涨（被刷或配额太小）
+      - alert: AgentFlowRateLimitSpike
+        expr: sum(rate(agentflow_http_requests_total{status="429"}[5m])) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "AgentFlow 429 限流速率 > 1 req/s"
+          description: "过去 5 分钟 429 速率 {{ $value | humanize }}/s，可能有人在刷接口或限流阈值过小"
+
+      # 5xx 错误出现
+      - alert: AgentFlowServerErrors
+        expr: sum(rate(agentflow_http_requests_total{status=~"5.."}[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "AgentFlow 出现 5xx 服务端错误"
+          description: "过去 5 分钟 5xx 速率 {{ $value | humanize }}/s，查看日志（request_id 串联）定位"
+
+      # 有 LLM 调用但连续 5 分钟零成功（模型完全不可用）
+      - alert: AgentFlowLLMNoSuccess
+        expr: |
+          sum(rate(agentflow_llm_requests_total[5m])) > 0
+          and
+          sum(rate(agentflow_llm_requests_total{outcome="success"}[5m])) == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "AgentFlow LLM 连续 5 分钟零成功调用"
+          description: "有请求进入但没有成功调用 → 主备模型都不可用"

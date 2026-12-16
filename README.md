@@ -210,6 +210,16 @@ API_AUTH_KEY=换成你自己的强随机串
 
 ---
 
+## 部署就绪与监控
+
+- **容器**：Dockerfile 以非 root 用户 `appuser` 运行，内置 `HEALTHCHECK` 探 `/health`；compose 给 agentflow 配 healthcheck（MySQL/Redis 健康后启动）
+- **依赖可复现**：`requirements.lock`（`uv pip compile requirements.txt --universal -o requirements.lock` 生成，95 个包）
+- **监控可选栈**（`docker compose --profile monitoring up -d`）：
+  - Prometheus：抓 `agentflow:9000/metrics`（`monitoring/prometheus.yml` 的 Bearer credentials 需与 `.env` 的 `API_AUTH_KEY` 一致）
+  - 告警：`monitoring/alerts.yml` —— LLM 失败率 >20% / 429 速率 >1/s / 5xx / LLM 连续零成功
+  - Grafana：`http://localhost:3000`（admin/agentflow），数据源与 8 面板看板自动装配
+- CI：Python 3.10/3.11 矩阵 + `--cov-fail-under=50`；`tests/test_redis_integration.py`（@slow，需本地 Redis）
+
 ## 核心技术
 
 ### ReAct 循环
@@ -336,7 +346,7 @@ Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。
 | Bing RSS | 网页搜索（标准库直连，无需 API Key） |
 | asyncio | 异步编程 |
 | Docker + docker-compose | 容器化部署 |
-| pytest | 单元测试 (426 tests) |
+| pytest | 单元测试 (431 tests) |
 | black + ruff | 代码规范 |
 
 ---
@@ -349,7 +359,7 @@ Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。
 > - 基于 FAISS 实现向量语义检索 RAG，支持文档上传与持久化
 > - 落地校园二手交易防骗场景：12 条诈骗规则 + 比价预警 + 端到端风险评估
 > - 构建 Agent 评测框架：110 条标注用例，工具准确率 91.1%，欺诈 F1=0.84
-> - 全链路异步架构 + Docker 容器化 + 426 个单元测试 + 日志轮转
+> - 全链路异步架构 + Docker 容器化 + 431 个单元测试 + 日志轮转
 
 ---
 

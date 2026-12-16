@@ -14,30 +14,43 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 # ====== 安装 Python 依赖 ======
-# 先单独复制 requirements.txt——利用 Docker 层缓存：
-#   改了代码 → 前面依赖层不重建（如果 requirements.txt 没变）
+# 先单独复制依赖清单——利用 Docker 层缓存：
+#   改了代码 → 前面依赖层不重建（依赖没变）
 #   改了依赖 → 前面层才重建
-COPY requirements.txt .
+# requirements.lock 是 uv 锁定的全量依赖（含传递依赖），保证构建可复现；
+# 改依赖后重新生成：uv pip compile requirements.txt --universal -o requirements.lock
+COPY requirements.txt requirements.lock .
 
 # 使用国内 pip 镜像（清华源，速度快 10 倍+）
 RUN pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.lock
 
 # ====== 复制源码 ======
 # 依赖装完后再复制源码——修改代码不影响 pip 安装那层
 COPY *.py .
 COPY static ./static
 
-# ====== RAG 数据目录 ======
-# 容器里创建数据目录，运行时可挂载宿主机目录覆盖
-RUN mkdir -p /app/data/rag
+# ====== 非 root 运行用户 ======
+# 容器内进程被攻破时，非 root 账号不能改系统文件/依赖包，缩小爆炸半径
+RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin appuser
+
+# ====== RAG 数据 / 日志 / 缓存目录 ======
+# 容器里创建数据目录，运行时可挂载宿主机目录覆盖；统一 chown 给非 root 用户
+RUN mkdir -p /app/data/rag /app/logs /home/appuser/.cache && chown -R appuser:appuser /app /home/appuser/.cache
 
 # ====== HuggingFace 镜像（国内加速） ======
 # 设为环境变量，可在 docker-compose 中覆盖
 ENV HF_ENDPOINT=https://hf-mirror.com
+ENV HOME=/home/appuser
+
+USER appuser
 
 # ====== 暴露端口 ======
 EXPOSE 9000
+
+# ====== 健康检查 ======
+# 用标准库 urllib（slim 镜像没有 curl）探测 /health；容器编排据此判断实例是否可用
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/health', timeout=3)" || exit 1
 
 # ====== 启动命令 ======
 # 用 python server.py 而非 uvicorn CLI：
