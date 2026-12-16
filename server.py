@@ -6,6 +6,7 @@ Day 6：Web 服务 —— 把 Agent 变成网页（已更新 Q&A 21 条）
 """
 
 import asyncio
+import atexit
 import contextlib
 import json
 import queue
@@ -202,6 +203,28 @@ def _persist_loop() -> None:
             save_message(sid, msg)
         except Exception as e:
             logger.warning("消息落库失败（session=%s）：%s", sid, e)
+        finally:
+            _persist_queue.task_done()
+
+
+def flush_persist_queue(timeout: float = 5.0, q: queue.Queue | None = None) -> bool:
+    """优雅关停：等待后台落库线程把已入队的消息全部写完（最多等 timeout 秒）。
+
+    返回 True=队列已清空；False=超时仍有未完成项。
+    进程退出时 atexit 自动调用，避免 daemon 线程被直接掐断丢最后几条消息。
+    """
+    target = q if q is not None else _persist_queue
+    done = threading.Event()
+
+    def _wait():
+        target.join()
+        done.set()
+
+    threading.Thread(target=_wait, daemon=True, name="persist-flush").start()
+    return done.wait(timeout)
+
+
+atexit.register(lambda: flush_persist_queue(5.0))
 
 
 def _enqueue_persist(sid: str, msg: dict) -> None:
@@ -570,7 +593,7 @@ async def chat_endpoint(request: Request):
             logger.warning("输入被护栏拦截：%s", blocked_msg)
             return _blocked_sse(blocked_msg)
 
-    logger.info("收到聊天请求：%.50s", user_input)
+    logger.info("收到聊天请求：长度 %d 字符", len(user_input))
 
     # ====== 异步生成器：把统一引擎的事件流序列化成 SSE ======
     async def stream():
@@ -662,13 +685,16 @@ async def orchestrate_endpoint(request: Request):
     if body is None:
         return JSONResponse({"ok": False, "error": "请求体必须是合法的 JSON 对象"}, status_code=400)
     user_input = body.get("message", "")
+    session_id = body.get("session_id", "") or ""
+    if not isinstance(session_id, str):
+        session_id = ""
     invalid = _invalid_message(user_input)
     if invalid:
         return invalid
 
-    # 输入护栏：多 Agent 路径同样拦截注入
+    # 输入护栏：多 Agent 路径同样拦截注入（与 /chat 共用会话锁定 + Redis 状态）
     if config.guard_enabled:
-        blocked_msg = InputGuard.check_with_session(user_input)
+        blocked_msg = _check_input_guard(user_input, session_id)
         if blocked_msg:
             return _blocked_sse(blocked_msg)
 
@@ -693,13 +719,16 @@ async def fraud_check_endpoint(request: Request):
     if body is None:
         return JSONResponse({"ok": False, "error": "请求体必须是合法的 JSON 对象"}, status_code=400)
     user_input = body.get("message", "")
+    session_id = body.get("session_id", "") or ""
+    if not isinstance(session_id, str):
+        session_id = ""
     invalid = _invalid_message(user_input, label="信息")
     if invalid:
         return invalid
 
-    # 输入护栏：防骗流水线同样拦截注入
+    # 输入护栏：防骗流水线同样拦截注入（与 /chat 共用会话锁定 + Redis 状态）
     if config.guard_enabled:
-        blocked_msg = InputGuard.check_with_session(user_input)
+        blocked_msg = _check_input_guard(user_input, session_id)
         if blocked_msg:
             return _blocked_sse(blocked_msg)
 

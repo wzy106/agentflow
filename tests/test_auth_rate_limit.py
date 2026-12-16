@@ -221,3 +221,26 @@ class TestClientIpAndProxy:
         assert client.get("/me", headers={"X-Forwarded-For": "1.1.1.1"}).status_code == 200
         # 换一个伪造 IP 仍然是同一桶 → 429
         assert client.get("/me", headers={"X-Forwarded-For": "2.2.2.2"}).status_code == 429
+
+
+class TestMemoryLimiterBounds:
+    def test_evicts_oldest_key_when_over_max(self):
+        from auth import SlidingWindowLimiter
+
+        limiter = SlidingWindowLimiter(limit=5, window=60.0, max_keys=3)
+        assert limiter.allow("a", now=1.0)
+        assert limiter.allow("b", now=2.0)
+        assert limiter.allow("c", now=3.0)
+        assert limiter.allow("d", now=4.0)  # 新 key 触发淘汰最旧 key "a"
+        assert len(limiter._events) <= 3
+        assert "a" not in limiter._events
+        assert "d" in limiter._events
+
+    def test_expired_keys_cleaned_before_eviction(self):
+        from auth import SlidingWindowLimiter
+
+        limiter = SlidingWindowLimiter(limit=5, window=10.0, max_keys=2)
+        assert limiter.allow("old1", now=0.0)
+        assert limiter.allow("old2", now=0.5)
+        assert limiter.allow("fresh", now=100.0)  # 旧 key 全部过期 → 先清过期
+        assert set(limiter._events) == {"fresh"}

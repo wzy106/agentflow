@@ -14,6 +14,7 @@
 import contextvars
 import hmac
 import ipaddress
+import threading
 import time
 import uuid
 from collections import deque
@@ -75,32 +76,59 @@ class SlidingWindowLimiter:
 
     数据结构：{key: deque[请求时间戳]}。allow(key) 先剔除窗口外的旧时间戳，
     数量未达上限就记录本次时间并放行，否则拒绝。
+
+    内存上限：匿名限流的 key 可能来自大量不同 IP。key 数量超过 max_keys 时
+    先清掉窗口外的过期 key，仍超限则按最后活跃时间淘汰最旧的——
+    防止限流器字典无限膨胀（Redis 长时间不可用时的降级路径尤其需要）。
     """
 
-    def __init__(self, limit: int = 120, window: float = 60.0):
+    def __init__(self, limit: int = 120, window: float = 60.0, max_keys: int = 10000):
         self.limit = limit
         self.window = window
+        self.max_keys = max_keys
         self._events: dict[str, deque] = {}
+        self._lock = threading.Lock()
 
     def allow(self, key: str, now: float | None = None) -> bool:
         if self.limit <= 0:
             return True
         now = time.monotonic() if now is None else now
-        bucket = self._events.get(key)
-        if bucket is None:
-            bucket = deque()
-            self._events[key] = bucket
+        with self._lock:
+            bucket = self._events.get(key)
+            if bucket is None:
+                if len(self._events) >= self.max_keys:
+                    self._evict(now, protect=key)
+                bucket = deque()
+                self._events[key] = bucket
+            cutoff = now - self.window
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if len(bucket) >= self.limit:
+                return False
+            bucket.append(now)
+            return True
+
+    def _evict(self, now: float, protect: str) -> None:
+        """清过期 key；仍超上限按最后活跃时间淘汰最旧（不淘汰当前 key）。"""
         cutoff = now - self.window
-        while bucket and bucket[0] <= cutoff:
-            bucket.popleft()
-        if len(bucket) >= self.limit:
-            return False
-        bucket.append(now)
-        return True
+        for k in [
+            k for k, dq in self._events.items() if k != protect and (not dq or dq[-1] <= cutoff)
+        ]:
+            del self._events[k]
+        overflow = len(self._events) - self.max_keys + 1  # +1 = 即将插入的新 key
+        if overflow > 0:
+            oldest = sorted(
+                (dq[-1] if dq else float("-inf"), k)
+                for k, dq in self._events.items()
+                if k != protect
+            )
+            for _, k in oldest[:overflow]:
+                del self._events[k]
 
     def reset(self) -> None:
         """清空所有计数（测试 / 热更新配置时用）。"""
-        self._events.clear()
+        with self._lock:
+            self._events.clear()
 
 
 # Redis 滑动窗口的原子实现：清理过期成员 → 计数 → 未满则写入 → 续期。

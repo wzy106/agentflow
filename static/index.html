@@ -570,7 +570,7 @@ async function checkFraud() {
         const res = await fetch('/fraud/check', {
             method: 'POST',
             headers: authHeaders(),
-            body: JSON.stringify({ message: text }),
+            body: JSON.stringify({ message: text, session_id: sessionId }),
         });
         if (res.status === 401) {
             sessionStorage.removeItem('apiKey');
