@@ -1,0 +1,177 @@
+"""
+多用户令牌认证 + 限流回归测试
+
+覆盖：
+  - token:username 解析 / 兼容旧 API_AUTH_KEY
+  - /me 返回当前用户；无效 token 401
+  - 不同用户同 session_id 会话隔离（历史互不可见）
+  - SlidingWindowLimiter 窗口语义；超限 429 + Retry-After；用户间配额独立
+"""
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _reset_limiter():
+    import server as server_mod
+
+    server_mod._rate_limiter.reset()
+    yield
+    server_mod._rate_limiter.reset()
+
+
+def _make_client():
+    from fastapi.testclient import TestClient
+
+    from server import app
+
+    return TestClient(app)
+
+
+class TestTokenParsing:
+    def test_load_tokens_from_api_tokens(self, monkeypatch):
+        from auth import load_tokens
+        from config import config
+
+        monkeypatch.setattr(config, "api_auth_key", "")
+        monkeypatch.setattr(config, "api_tokens", "tokA:alice, tokB:bob")
+        assert load_tokens() == [("tokA", "alice"), ("tokB", "bob")]
+
+    def test_token_without_username_defaults_user(self, monkeypatch):
+        from auth import load_tokens
+        from config import config
+
+        monkeypatch.setattr(config, "api_auth_key", "")
+        monkeypatch.setattr(config, "api_tokens", "solo-token")
+        assert load_tokens() == [("solo-token", "user")]
+
+    def test_legacy_api_auth_key_as_admin(self, monkeypatch):
+        from auth import load_tokens
+        from config import config
+
+        monkeypatch.setattr(config, "api_auth_key", "legacy-key")
+        monkeypatch.setattr(config, "api_tokens", "")
+        assert load_tokens() == [("legacy-key", "admin")]
+
+    def test_authenticate_returns_user(self, monkeypatch):
+        from auth import authenticate
+        from config import config
+
+        monkeypatch.setattr(config, "api_auth_key", "")
+        monkeypatch.setattr(config, "api_tokens", "tokA:alice,tokB:bob")
+        assert authenticate("Bearer tokA") == "alice"
+        assert authenticate("Bearer tokB") == "bob"
+        assert authenticate("Bearer wrong") is None
+        assert authenticate("") is None
+        assert authenticate("Basic tokA") is None
+
+
+class TestMultiUserAuthHTTP:
+    def _enable_tokens(self, monkeypatch):
+        from config import config
+
+        monkeypatch.setattr(config, "api_auth_key", "")
+        monkeypatch.setattr(config, "api_tokens", "tok-alice:alice,tok-bob:bob")
+
+    def test_me_returns_logged_in_user(self, monkeypatch):
+        self._enable_tokens(monkeypatch)
+        client = _make_client()
+        r_alice = client.get("/me", headers={"Authorization": "Bearer tok-alice"})
+        assert r_alice.status_code == 200
+        assert r_alice.json()["user"] == "alice"
+        assert r_alice.json()["auth_enabled"] is True
+        r_bob = client.get("/me", headers={"Authorization": "Bearer tok-bob"})
+        assert r_bob.json()["user"] == "bob"
+
+    def test_invalid_token_401(self, monkeypatch):
+        self._enable_tokens(monkeypatch)
+        client = _make_client()
+        assert client.get("/me", headers={"Authorization": "Bearer nope"}).status_code == 401
+        assert client.get("/me").status_code == 401
+
+    def test_legacy_key_still_works(self, monkeypatch):
+        from config import config
+
+        monkeypatch.setattr(config, "api_auth_key", "legacy-key")
+        monkeypatch.setattr(config, "api_tokens", "")
+        client = _make_client()
+        r = client.get("/me", headers={"Authorization": "Bearer legacy-key"})
+        assert r.status_code == 200
+        assert r.json()["user"] == "admin"
+
+    def test_sessions_are_isolated_between_users(self, monkeypatch):
+        self._enable_tokens(monkeypatch)
+        from auth import current_user_var
+        from server import get_session_memory
+
+        token = current_user_var.set("alice")
+        try:
+            get_session_memory("shared").add_user_message("alice 的秘密")
+        finally:
+            current_user_var.reset(token)
+
+        client = _make_client()
+        r_alice = client.get(
+            "/chat/history?session_id=shared",
+            headers={"Authorization": "Bearer tok-alice"},
+        )
+        r_bob = client.get(
+            "/chat/history?session_id=shared",
+            headers={"Authorization": "Bearer tok-bob"},
+        )
+        assert any("alice 的秘密" in m["content"] for m in r_alice.json()["messages"])
+        assert r_bob.json()["messages"] == []
+
+
+class TestRateLimit:
+    def test_sliding_window_limiter_unit(self):
+        from auth import SlidingWindowLimiter
+
+        limiter = SlidingWindowLimiter(limit=2, window=1.0)
+        assert limiter.allow("k", now=0.0) is True
+        assert limiter.allow("k", now=0.1) is True
+        assert limiter.allow("k", now=0.2) is False  # 窗口内已满
+        assert limiter.allow("k", now=1.05) is True  # 0.0 的旧记录已滑出窗口
+        assert limiter.allow("other", now=0.2) is True  # key 之间互不影响
+
+    def test_limit_disabled_when_zero(self):
+        from auth import SlidingWindowLimiter
+
+        limiter = SlidingWindowLimiter(limit=0)
+        assert all(limiter.allow("k", now=float(i)) for i in range(10))
+
+    def test_third_request_returns_429(self, monkeypatch):
+        from config import config
+        from server import _rate_limiter
+
+        monkeypatch.setattr(config, "rate_limit_per_minute", 2)
+        monkeypatch.setattr(config, "api_auth_key", "test-key")
+        monkeypatch.setattr(config, "api_tokens", "")
+        _rate_limiter.reset()
+        client = _make_client()
+        headers = {"Authorization": "Bearer test-key"}
+        assert client.get("/me", headers=headers).status_code == 200
+        assert client.get("/me", headers=headers).status_code == 200
+        r = client.get("/me", headers=headers)
+        assert r.status_code == 429
+        assert r.json()["ok"] is False
+        assert r.headers.get("Retry-After") == "60"
+
+    def test_users_have_independent_quotas(self, monkeypatch):
+        from config import config
+
+        monkeypatch.setattr(config, "rate_limit_per_minute", 1)
+        monkeypatch.setattr(config, "api_auth_key", "")
+        monkeypatch.setattr(config, "api_tokens", "tok-alice:alice,tok-bob:bob")
+        client = _make_client()
+        assert client.get("/me", headers={"Authorization": "Bearer tok-alice"}).status_code == 200
+        assert client.get("/me", headers={"Authorization": "Bearer tok-alice"}).status_code == 429
+        assert client.get("/me", headers={"Authorization": "Bearer tok-bob"}).status_code == 200
+
+    def test_whitelist_paths_not_rate_limited(self, monkeypatch):
+        from config import config
+
+        monkeypatch.setattr(config, "rate_limit_per_minute", 1)
+        client = _make_client()
+        for _ in range(3):
+            assert client.get("/health").status_code == 200

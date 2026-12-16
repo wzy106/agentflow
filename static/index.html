@@ -170,7 +170,7 @@
     </div>
 </div>
 <header>
-    <span>AgentFlow — 我的 AI 助手</span>
+    <span>AgentFlow — 我的 AI 助手 <span id="whoami" style="font-size:12px;color:#a0a0c0;font-weight:400;"></span></span>
     <button id="newSessionBtn" title="清空当前对话并开启新会话">＋ 新会话</button>
 </header>
 <div id="mode-bar">
@@ -228,6 +228,7 @@ const loginOverlay = document.getElementById('login-overlay');
 const loginKey = document.getElementById('loginKey');
 const loginBtn = document.getElementById('loginBtn');
 const loginError = document.getElementById('login-error');
+const whoami = document.getElementById('whoami');
 
 function authHeaders(extra) {
     return Object.assign(
@@ -239,10 +240,31 @@ function authHeaders(extra) {
 function updateUI() {
     if (apiKey) {
         loginOverlay.style.display = 'none';
+        checkMe();
     } else {
         loginOverlay.style.display = 'flex';
         loginKey.focus();
     }
+}
+
+// 校验令牌并显示当前用户名（多用户令牌：每个 token 对应一个用户）
+async function checkMe() {
+    if (!apiKey) return;
+    try {
+        const res = await fetch('/me', { headers: { 'Authorization': 'Bearer ' + apiKey } });
+        if (res.status === 401) {
+            sessionStorage.removeItem('apiKey');
+            apiKey = '';
+            loginOverlay.style.display = 'flex';
+            loginError.style.display = 'block';
+            whoami.textContent = '';
+            return;
+        }
+        const data = await res.json();
+        if (data.ok) {
+            whoami.textContent = data.auth_enabled ? '（用户：' + data.user + '）' : '';
+        }
+    } catch (e) { /* 网络失败不影响使用 */ }
 }
 
 loginBtn.addEventListener('click', () => {

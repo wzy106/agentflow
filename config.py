@@ -101,6 +101,11 @@ class Config:
 
     # ========== Auth 配置（空字符串 = 不启用认证） ==========
     api_auth_key = os.getenv("API_AUTH_KEY", "")
+    # 多用户令牌：逗号分隔的 "token:用户名"，如 "tok-alice:alice,tok-bob:bob"
+    # 与 API_AUTH_KEY 可共存（API_AUTH_KEY 视为用户 admin）；两者都空 = 不启用认证
+    api_tokens = os.getenv("API_TOKENS", "")
+    # 限流：每个用户（未启用认证时按客户端 IP）每分钟最多请求数；<=0 关闭限流
+    rate_limit_per_minute = _get_int("RATE_LIMIT_PER_MINUTE", "120")
 
     # ========== Server 配置 ==========
     # 默认只监听本机（127.0.0.1）——配合默认无鉴权，避免服务裸奔到局域网/公网。

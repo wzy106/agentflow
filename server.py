@@ -7,7 +7,6 @@ Day 6：Web 服务 —— 把 Agent 变成网页（已更新 Q&A 21 条）
 
 import asyncio
 import contextlib
-import hmac
 import json
 import queue
 import threading
@@ -26,6 +25,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 # StreamingResponse      → 返回持续推送的数据流（SSE）
 # JSONResponse           → 返回 JSON 格式响应（如 401 认证失败）
 from agent import react_stream, shared_client
+from auth import SlidingWindowLimiter, auth_enabled, authenticate, current_user_var, load_tokens
 from config import config
 from feedback import ALLOWED_FEEDBACK, save_feedback
 from fraud_pipeline import assess_listing_stream
@@ -54,21 +54,31 @@ _MAX_SESSIONS = 100
 MAX_MESSAGE_CHARS = 8000  # 单条消息长度上限（防止超长输入撑爆 prompt / 内存）
 # 同一会话串行执行：两个 /chat 并发打同一个 session_id 会把同一份记忆写乱
 _session_locks: dict = {}
+# 请求级限流器：按用户（未认证时按客户端 IP）滑动窗口计数
+_rate_limiter = SlidingWindowLimiter(limit=config.rate_limit_per_minute)
+# 免认证/限流的路径：首页、API 文档、健康检查
+_AUTH_WHITELIST = ("/", "/docs", "/openapi.json", "/health")
+
+
+def _scoped_sid(session_id: str = "") -> str:
+    """会话键带用户维度——不同用户即便填同一个 session_id 也互相隔离、互不可见"""
+    return f"{current_user_var.get()}:{session_id or 'default'}"
 
 
 def _get_session_lock(sid: str) -> asyncio.Lock:
     """按会话取一把 asyncio.Lock（绑定当前事件循环——测试里多个 loop 复用也安全）"""
     loop = asyncio.get_running_loop()
-    entry = _session_locks.get(sid)
+    key = _scoped_sid(sid)
+    entry = _session_locks.get(key)
     if entry is None or entry[0] is not loop:
         entry = (loop, asyncio.Lock())
-        _session_locks[sid] = entry
+        _session_locks[key] = entry
     return entry[1]
 
 
 def get_session_guard(session_id: str = "") -> SessionGuard:
     """按会话返回独立的 SessionGuard——连续可疑输入锁定会话，Web 入口同样生效。"""
-    sid = session_id or "default"
+    sid = _scoped_sid(session_id)
     with _sessions_lock:
         guard = _session_guards.get(sid)
         if guard is None:
@@ -133,15 +143,16 @@ def _build_memory(sid: str) -> ConversationMemory:
 
 def get_session_memory(session_id: str = "") -> ConversationMemory:
     """按会话返回独立的对话记忆——不同用户/会话互不串号。"""
-    sid = session_id or "default"
+    sid = _scoped_sid(session_id)
     with _sessions_lock:
         entry = _sessions.get(sid)
         if entry is None:
             if len(_sessions) >= _MAX_SESSIONS:
-                # 淘汰最久未访问的会话（记忆和护栏一起清）
+                # 淘汰最久未访问的会话（记忆、护栏、锁一起清）
                 oldest = min(_sessions, key=lambda k: _sessions[k][1])
                 del _sessions[oldest]
                 _session_guards.pop(oldest, None)
+                _session_locks.pop(oldest, None)
             _sessions[sid] = (_build_memory(sid), time.time())
             return _sessions[sid][0]
         _sessions[sid] = (entry[0], time.time())  # 刷新最近活跃时间
@@ -305,30 +316,45 @@ app = FastAPI(title="AgentFlow")
 # title 显示在自动生成的 API 文档页面（/docs）上
 
 
-# ====== Day 21：认证中间件 ======
+# ====== Day 21 + 加固：认证 + 限流中间件 ======
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
-    """检查 API Key——除了首页，其他接口都要带 Authorization 头"""
+    """多用户令牌认证（API_TOKENS / API_AUTH_KEY）+ 每用户滑动窗口限流"""
+    path = request.url.path
     # 首页 + API 文档 + 健康检查放行（容器健康检查无法带鉴权头）
-    if request.url.path in ("/", "/docs", "/openapi.json", "/health"):
+    if path in _AUTH_WHITELIST:
         return await call_next(request)
-    # 没配密钥 → 跳过检查（开发环境友好）
-    if not config.api_auth_key:
-        return await call_next(request)
-    # 检查 Authorization: Bearer <key>
-    auth = request.headers.get("Authorization", "")
-    expected = f"Bearer {config.api_auth_key}"
-    # 用恒定时间比较（hmac.compare_digest）而非 != —— 防止时序侧信道暴力猜测密钥
-    if not hmac.compare_digest(auth, expected):
-        # WARNING：有人带错密钥来敲门——正常用户偶尔敲错没事，
-        # 短时间大量 401 就是有人在暴力试探，日志留档才能发现
-        client_host = request.client.host if request.client else "unknown"
-        logger.warning("认证失败：%s 访问 %s（401）", client_host, request.url.path)
+
+    # ---- 1. 认证：解析 Bearer token → 用户名 ----
+    tokens = load_tokens()
+    user = "anonymous"
+    if tokens:
+        auth = request.headers.get("Authorization", "")
+        user = authenticate(auth)
+        if user is None:
+            # 带错密钥来敲门——短时间大量 401 就是有人在暴力试探，日志留档
+            client_host = request.client.host if request.client else "unknown"
+            logger.warning("认证失败：%s 访问 %s（401）", client_host, path)
+            return JSONResponse({"ok": False, "error": "无效的 API Key"}, status_code=401)
+
+    # ---- 2. 限流：按用户维度（未启用认证时按客户端 IP）----
+    client_host = request.client.host if request.client else "unknown"
+    rate_key = user if user != "anonymous" else f"anon:{client_host}"
+    _rate_limiter.limit = config.rate_limit_per_minute  # 运行时读取配置（测试/调整即时生效）
+    if not _rate_limiter.allow(rate_key):
+        logger.warning("限流触发：%s 访问 %s（429）", user, path)
         return JSONResponse(
-            {"ok": False, "error": "无效的 API Key"},
-            status_code=401,
+            {"ok": False, "error": "请求过于频繁，请稍后再试"},
+            status_code=429,
+            headers={"Retry-After": "60"},
         )
-    return await call_next(request)
+
+    # ---- 3. 把用户名放进 contextvar：下游做会话隔离 / 日志 / /me ----
+    token = current_user_var.set(user)
+    try:
+        return await call_next(request)
+    finally:
+        current_user_var.reset(token)
 
 
 # call_next(request) = 把请求交给下一个处理者——路由函数（chat_endpoint 等）
@@ -438,12 +464,18 @@ async def chat_endpoint(request: Request):
     return _sse_response(stream())
 
 
+@app.get("/me")
+async def me():
+    """当前登录用户（token 有效性校验 / 前端显示用户名）"""
+    return {"ok": True, "user": current_user_var.get(), "auth_enabled": auth_enabled()}
+
+
 @app.get("/chat/history")
 async def chat_history(session_id: str = ""):
     """返回某会话的历史对话（user/assistant 文本），供前端刷新后恢复聊天记录"""
     sid = session_id or "default"
     with _sessions_lock:
-        entry = _sessions.get(sid)
+        entry = _sessions.get(_scoped_sid(session_id))
     if entry is None:
         return {"ok": True, "session_id": sid, "messages": []}
     messages = [

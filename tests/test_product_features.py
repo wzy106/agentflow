@@ -189,11 +189,19 @@ class TestChatHistory:
     """GET /chat/history —— 刷新页面后恢复聊天记录"""
 
     def test_returns_user_and_assistant_messages(self, client):
+        from auth import current_user_var
+        from config import config
         from server import get_session_memory
 
-        mem = get_session_memory("history-test")
-        mem.add_user_message("我叫小明")
-        mem.add_assistant_message("你好小明")
+        # 会话键带用户维度：写入时用与 HTTP 请求相同的用户身份（配置了 API_AUTH_KEY 即 admin）
+        user = "admin" if config.api_auth_key else "anonymous"
+        token = current_user_var.set(user)
+        try:
+            mem = get_session_memory("history-test")
+            mem.add_user_message("我叫小明")
+            mem.add_assistant_message("你好小明")
+        finally:
+            current_user_var.reset(token)
 
         resp = client.get("/chat/history?session_id=history-test", headers=client.auth_headers)
         assert resp.status_code == 200
