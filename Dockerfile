@@ -18,8 +18,8 @@ WORKDIR /app
 #   改了代码 → 前面依赖层不重建（依赖没变）
 #   改了依赖 → 前面层才重建
 # requirements.lock 是 uv 锁定的全量依赖（含传递依赖），保证构建可复现；
-# 改依赖后重新生成（按最低支持版本 3.10 解析；3.10/3.11/镜像共用一份）：
-#   uv pip compile requirements.txt --python-version 3.10 -o requirements.lock
+# 改依赖后重新生成（universal + 锚定最低支持 3.10：跨平台/跨 Python 版本 marker，一份通用）：
+#   uv pip compile requirements.txt --universal --python-version 3.10 -o requirements.lock
 COPY requirements.txt requirements.lock .
 
 # 使用国内 pip 镜像（清华源，速度快 10 倍+）
