@@ -213,7 +213,7 @@ API_AUTH_KEY=换成你自己的强随机串
 ## 部署就绪与监控
 
 - **容器**：Dockerfile 以非 root 用户 `appuser` 运行，内置 `HEALTHCHECK` 探 `/health`；compose 给 agentflow 配 healthcheck（MySQL/Redis 健康后启动）
-- **依赖可复现**：`requirements.lock`（`uv pip compile requirements.txt --universal -o requirements.lock` 生成，95 个包）
+- **依赖可复现**：`requirements.lock`（`uv pip compile requirements.txt --python-version 3.10 -o requirements.lock` 生成，75 个包；按最低支持 3.10 解析，3.10/3.11 与镜像共用）
 - **监控可选栈**（`docker compose --profile monitoring up -d`）：
   - Prometheus：抓 `agentflow:9000/metrics`（`monitoring/prometheus.yml` 的 Bearer credentials 需与 `.env` 的 `API_AUTH_KEY` 一致）
   - 告警：`monitoring/alerts.yml` —— LLM 失败率 >20% / 429 速率 >1/s / 5xx / LLM 连续零成功
