@@ -35,6 +35,7 @@ from auth import (
     resolve_client_ip,
 )
 from config import config
+from distributed_lock import RedisLock
 from feedback import ALLOWED_FEEDBACK, save_feedback
 from fraud_pipeline import assess_listing_stream
 from guard import InputGuard, SessionGuard
@@ -44,6 +45,7 @@ from orchestrator import Orchestrator
 from rag import rag
 from redis_cache import get as cache_get
 from redis_cache import set as cache_set
+from session_store import load_session, save_session
 
 logger = get_logger(__name__)
 # __name__ = "server"（或 "__main__"，直接运行时）→ 挂在 agent 树下
@@ -70,6 +72,9 @@ _rate_limiter = RedisRateLimiter(limit=config.rate_limit_per_minute)
 _AUTH_WHITELIST = ("/", "/docs", "/openapi.json", "/health")
 # 护栏状态外置到 Redis（多 worker 共享会话锁定/可疑计数）；TTL 24h
 _GUARD_STATE_TTL = 86400
+# 分布式会话锁：TTL 60s（后台每 1/3 TTL 自动续期）；等锁上限 30s
+SESSION_LOCK_TTL_MS = 60000
+SESSION_LOCK_WAIT_SECONDS = 30.0
 
 
 def _scoped_sid(session_id: str = "") -> str:
@@ -159,6 +164,25 @@ def _check_input_guard(user_input: str, session_id: str) -> str | None:
     blocked_msg = InputGuard.check_with_session(user_input, guard)
     cache_set(state_key, guard.export_state(), ttl=_GUARD_STATE_TTL)
     return blocked_msg
+
+
+def _snapshot_messages(mem: ConversationMemory) -> list[dict]:
+    """会话快照内容：去掉 system 消息（快照只存对话本体，system 由记忆类自己锚定）"""
+    return [m for m in mem.get_messages() if m.get("role") != "system"]
+
+
+def _refresh_memory_from_cache(mem: ConversationMemory, session_id: str) -> bool:
+    """多 worker 共享：从 Redis 读取该会话最新快照覆盖本地记忆（无快照则保持原样）。"""
+    cached = load_session(_scoped_sid(session_id))
+    if cached:
+        mem.replace_messages(cached)
+        return True
+    return False
+
+
+def _persist_snapshot(mem: ConversationMemory, session_id: str) -> None:
+    """把本轮结束后的最新记忆快照写回 Redis（其他 worker / 历史恢复共享）。"""
+    save_session(_scoped_sid(session_id), _snapshot_messages(mem))
 
 
 # ====== 异步落库：消息先入队，后台单线程顺序写 MySQL ======
@@ -552,21 +576,42 @@ async def chat_endpoint(request: Request):
     async def stream():
         yield _sse({"type": "start"})
         try:
-            # 同一会话串行：并发请求排队，避免同一份记忆被两个流同时写乱
+            # 同一会话串行：先本地 asyncio.Lock，再跨 worker 的 Redis 分布式锁
             async with _get_session_lock(session_id):
-                # 按会话取独立记忆（MySQL 模式加载可能要读库，放线程里避免阻塞事件循环）
-                mem = await asyncio.to_thread(get_session_memory, session_id)
-                # 统一 ReAct 引擎——和 Agent.chat 同一份代码，工具授权/护栏行为不再漂移
-                async for event in react_stream(
-                    mem,
-                    user_input,
-                    name="server",
-                    allowed_tools=_web_allowed_tools(),  # WEB_ALLOWED_TOOLS 白名单；留空=全部工具
-                    stream_llm=_stream_llm,
-                    enable_guard=config.guard_enabled,
-                    input_guard=False,  # 上面已用同一个 session_guard 检查过
-                ):
-                    yield _sse(event)
+                dist_lock = RedisLock(
+                    f"sessionlock:{_scoped_sid(session_id)}",
+                    ttl_ms=SESSION_LOCK_TTL_MS,
+                    wait_timeout=SESSION_LOCK_WAIT_SECONDS,
+                )
+                if not await dist_lock.acquire():
+                    yield _sse(
+                        {"type": "final", "content": "该会话正在处理上一条消息，请稍后再试。"}
+                    )
+                    return
+                mem = None
+                try:
+                    # 按会话取独立记忆（MySQL 模式加载可能要读库，放线程里避免阻塞事件循环）
+                    mem = await asyncio.to_thread(get_session_memory, session_id)
+                    # 多 worker 共享：刷新该会话在 Redis 里的最新对话快照
+                    await asyncio.to_thread(_refresh_memory_from_cache, mem, session_id)
+                    # 统一 ReAct 引擎——和 Agent.chat 同一份代码，工具授权/护栏行为不再漂移
+                    async for event in react_stream(
+                        mem,
+                        user_input,
+                        name="server",
+                        allowed_tools=_web_allowed_tools(),  # WEB_ALLOWED_TOOLS 白名单；留空=全部工具
+                        stream_llm=_stream_llm,
+                        enable_guard=config.guard_enabled,
+                        input_guard=False,  # 上面已用同一个 session_guard 检查过
+                    ):
+                        yield _sse(event)
+                finally:
+                    # 成功/异常/断连都回写最新快照并释放分布式锁（极端崩溃由锁 TTL 兜底）
+                    if mem is not None:
+                        with contextlib.suppress(Exception):
+                            await asyncio.to_thread(_persist_snapshot, mem, session_id)
+                    with contextlib.suppress(Exception):
+                        await dist_lock.release()
         except Exception as e:
             logger.error("SSE 流异常：%s", e)
             yield _sse({"type": "final", "content": f"处理中断：{e}"})
@@ -595,13 +640,15 @@ async def metrics_endpoint():
 async def chat_history(session_id: str = ""):
     """返回某会话的历史对话（user/assistant 文本），供前端刷新后恢复聊天记录"""
     sid = session_id or "default"
-    with _sessions_lock:
-        entry = _sessions.get(_scoped_sid(session_id))
-    if entry is None:
-        return {"ok": True, "session_id": sid, "messages": []}
+    # 优先读 Redis 共享会话快照（可能由其他 worker 写入）；不可用/无缓存时回退本地记忆
+    source = await asyncio.to_thread(load_session, _scoped_sid(session_id))
+    if source is None:
+        with _sessions_lock:
+            entry = _sessions.get(_scoped_sid(session_id))
+        source = entry[0].messages if entry is not None else []
     messages = [
         {"role": m["role"], "content": m["content"]}
-        for m in entry[0].messages
+        for m in source
         if m.get("role") in ("user", "assistant") and m.get("content")
     ]
     return {"ok": True, "session_id": sid, "messages": messages}

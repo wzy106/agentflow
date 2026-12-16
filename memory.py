@@ -125,6 +125,18 @@ class ConversationMemory:
         if self.system_prompt:
             self.messages.append({"role": "system", "content": self.system_prompt})
 
+    def replace_messages(self, messages: list[dict]) -> None:
+        """用外部快照（Redis 会话缓存 / DB 恢复）覆盖当前历史。
+
+        保留 system prompt 在第一页（忽略快照里可能带的 system），
+        再应用窗口裁剪——多 worker 切换时从共享快照续聊。
+        """
+        self.messages = []
+        if self.system_prompt:
+            self.messages.append({"role": "system", "content": self.system_prompt})
+        self.messages.extend(m for m in messages if m.get("role") != "system")
+        self._trim()
+
 
 # ====== 专有 vs 自己定义的 ======
 #

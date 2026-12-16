@@ -133,6 +133,8 @@ myagent/
 ├── feedback.py           ← 防骗反馈闭环：用户纠错 JSONL 落盘待复核
 ├── auth.py               ← 多用户令牌认证 + Redis 滑动窗口限流（Lua 原子 + 内存降级）
 ├── metrics.py            ← 轻量指标注册表 + Prometheus /metrics 文本输出
+├── session_store.py      ← Redis 会话快照缓存（多 worker 共享对话，TTL 24h）
+├── distributed_lock.py   ← Redis 分布式会话锁（SET NX PX + Lua 校验释放/续期）
 ├── price_compare.py      ← 二手比价（RAG 市场价 + 偏离计算）
 ├── eval.py               ← 自动化评测脚本
 ├── eval_compare.py       ← 多 Provider 对比评测（ollama vs deepseek）
@@ -334,7 +336,7 @@ Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。
 | Bing RSS | 网页搜索（标准库直连，无需 API Key） |
 | asyncio | 异步编程 |
 | Docker + docker-compose | 容器化部署 |
-| pytest | 单元测试 (406 tests) |
+| pytest | 单元测试 (420 tests) |
 | black + ruff | 代码规范 |
 
 ---
@@ -347,7 +349,7 @@ Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。
 > - 基于 FAISS 实现向量语义检索 RAG，支持文档上传与持久化
 > - 落地校园二手交易防骗场景：12 条诈骗规则 + 比价预警 + 端到端风险评估
 > - 构建 Agent 评测框架：110 条标注用例，工具准确率 91.1%，欺诈 F1=0.84
-> - 全链路异步架构 + Docker 容器化 + 406 个单元测试 + 日志轮转
+> - 全链路异步架构 + Docker 容器化 + 420 个单元测试 + 日志轮转
 
 ---
 
