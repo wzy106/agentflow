@@ -1,0 +1,547 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AgentFlow</title>
+<style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+        background: #1a1a2e; color: #eee;
+        font-family: system-ui, sans-serif;
+        height: 100vh; display: flex; flex-direction: column;
+    }
+    header {
+        background: #16213e; padding: 14px 20px;
+        font-size: 18px; font-weight: 600; border-bottom: 1px solid #0f3460;
+        display: flex; justify-content: space-between; align-items: center;
+    }
+    header button {
+        background: #1a1a2e; color: #a0a0c0; border: 1px solid #0f3460;
+        padding: 6px 14px; border-radius: 6px; cursor: pointer; font-size: 12px;
+    }
+    header button:hover { color: #e0a458; border-color: #533483; }
+    #chat {
+        flex: 1; overflow-y: auto; padding: 16px;
+        display: flex; flex-direction: column; gap: 10px;
+    }
+    .msg {
+        max-width: 75%; padding: 10px 14px; border-radius: 8px;
+        line-height: 1.5; white-space: pre-wrap; word-break: break-word;
+        animation: fadeIn 0.3s;
+    }
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(6px); } }
+    .msg.user { align-self: flex-end; background: #0f3460; color: #fff; }
+    .msg.ai { align-self: flex-start; background: #16213e; border: 1px solid #0f3460; }
+    .msg.tool {
+        align-self: flex-start; background: #1a1a2e;
+        border: 1px solid #533483; font-size: 12px; color: #a0a0c0;
+    }
+    #examples {
+        background: #16213e; padding: 8px 16px 0; display: flex; gap: 8px; flex-wrap: wrap;
+        border-top: 1px solid #0f3460;
+    }
+    #examples button, .example-btn {
+        background: #1a1a2e; color: #a0a0c0; border: 1px solid #0f3460;
+        padding: 5px 12px; border-radius: 14px; cursor: pointer; font-size: 12px;
+    }
+    #examples button:hover, .example-btn:hover { color: #e0a458; border-color: #533483; }
+    #input-area {
+        background: #16213e; padding: 12px 16px; display: flex; gap: 8px;
+        border-top: 1px solid #0f3460;
+    }
+    #input-area input {
+        flex: 1; background: #1a1a2e; border: 1px solid #0f3460;
+        border-radius: 6px; padding: 10px; color: #eee; font-size: 14px; outline: none;
+    }
+    #input-area button {
+        background: #533483; color: #fff; border: none;
+        border-radius: 6px; padding: 10px 18px; cursor: pointer; font-size: 14px;
+    }
+    /* ====== 登录框 ====== */
+    #login-overlay {
+        position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+        background: rgba(26,26,46,0.95); display: flex;
+        align-items: center; justify-content: center; z-index: 100;
+    }
+    #login-box {
+        background: #16213e; padding: 30px; border-radius: 10px;
+        border: 1px solid #0f3460; text-align: center; min-width: 320px;
+    }
+    #login-box h2 { margin-bottom: 8px; font-size: 20px; }
+    #login-box p { color: #a0a0c0; font-size: 13px; margin-bottom: 16px; }
+    #login-box input {
+        width: 100%; background: #1a1a2e; border: 1px solid #0f3460;
+        border-radius: 6px; padding: 10px; color: #eee; font-size: 14px;
+        outline: none; margin-bottom: 12px;
+    }
+    #login-box button {
+        background: #533483; color: #fff; border: none;
+        border-radius: 6px; padding: 10px 24px; cursor: pointer; font-size: 14px;
+    }
+    #login-error { color: #e0557a; font-size: 12px; margin-top: 8px; display: none; }
+    /* ====== 模式切换 ====== */
+    #mode-bar { display: flex; gap: 4px; padding: 8px 16px 0; background: #16213e; }
+    #mode-bar button {
+        background: #1a1a2e; color: #a0a0c0; border: 1px solid #0f3460;
+        padding: 6px 16px; border-radius: 6px 6px 0 0; cursor: pointer;
+        font-size: 13px; border-bottom: none;
+    }
+    #mode-bar button.active { background: #1a1a2e; color: #e0a458; border-color: #533483; }
+    .page { display: none; flex: 1; flex-direction: column; overflow: hidden; }
+    .page.active { display: flex; }
+    /* ====== 防骗检查页 ====== */
+    #fraud-page { padding: 16px; gap: 12px; overflow-y: auto; }
+    #fraud-page textarea {
+        width: 100%; height: 110px; background: #1a1a2e;
+        border: 1px solid #0f3460; border-radius: 8px; padding: 12px;
+        color: #eee; font-size: 14px; resize: vertical; outline: none;
+        font-family: system-ui, sans-serif;
+    }
+    #fraud-page textarea:focus { border-color: #533483; }
+    #fraud-examples { display: flex; gap: 8px; flex-wrap: wrap; }
+    #fraud-actions { display: flex; gap: 8px; align-items: center; }
+    #fraud-actions button {
+        background: #533483; color: #fff; border: none;
+        border-radius: 6px; padding: 10px 24px; cursor: pointer; font-size: 14px;
+    }
+    #fraud-actions button:disabled { opacity: 0.5; cursor: not-allowed; }
+    #fraud-progress {
+        font-size: 12px; color: #a0a0c0; line-height: 1.8; white-space: pre-wrap;
+    }
+    #fraud-result {
+        flex: 1; overflow-y: auto; background: #1a1a2e;
+        border: 1px solid #0f3460; border-radius: 8px; padding: 14px;
+        font-size: 13px; line-height: 1.6; white-space: pre-wrap; word-break: break-word;
+        min-height: 120px;
+    }
+    .card-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+    .badge {
+        display: inline-block; padding: 3px 12px; border-radius: 12px;
+        font-size: 13px; font-weight: 700;
+    }
+    .badge.high { background: #5c1f2f; color: #ff8099; border: 1px solid #e0557a; }
+    .badge.medium { background: #4d3a1a; color: #f0c060; border: 1px solid #e0a458; }
+    .badge.low { background: #1e3a4d; color: #7ec8e3; border: 1px solid #4a90b8; }
+    .badge.none { background: #1d3d2a; color: #7add9e; border: 1px solid #3e9e66; }
+    .card-section { margin-top: 10px; }
+    .card-section .title { color: #e0a458; font-weight: 600; margin-bottom: 4px; }
+    .hit-item {
+        margin: 4px 0; padding: 6px 10px; border-radius: 6px;
+        background: #16213e; border-left: 3px solid #533483;
+    }
+    .hit-item.high { border-left-color: #e0557a; }
+    .hit-item.medium { border-left-color: #e0a458; }
+    .hit-item.low { border-left-color: #4a90b8; }
+    .degraded-note {
+        margin-top: 10px; padding: 6px 10px; border-radius: 6px;
+        background: #3d2b1a; color: #f0c060; font-size: 12px;
+    }
+    .price-line { color: #c0c0e0; margin-top: 4px; }
+    .llm-text { white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<!-- ====== 登录框 ====== -->
+<div id="login-overlay">
+    <div id="login-box">
+        <h2>AgentFlow</h2>
+        <p>请输入 API Key 以继续</p>
+        <input id="loginKey" type="password" placeholder="API Key" autofocus>
+        <button id="loginBtn">进入</button>
+        <div id="login-error">API Key 无效，请重试</div>
+    </div>
+</div>
+<header>
+    <span>AgentFlow — 我的 AI 助手</span>
+    <button id="newSessionBtn" title="清空当前对话并开启新会话">＋ 新会话</button>
+</header>
+<div id="mode-bar">
+    <button id="tab-chat" class="active" onclick="switchMode('chat')">对话</button>
+    <button id="tab-fraud" onclick="switchMode('fraud')">防骗检查</button>
+</div>
+
+<!-- ====== 对话页面 ====== -->
+<div id="chat-page" class="page active">
+    <div id="chat">
+        <div class="msg ai">你好！我能计算、搜索、执行代码。试试问我问题吧！</div>
+    </div>
+    <div id="examples">
+        <button onclick="useExample('12345 乘以 67890 等于多少')">算一算：12345 × 67890</button>
+        <button onclick="useExample('搜索 Python 最新版本号')">搜一搜：Python 最新版本</button>
+        <button onclick="useExample('用代码计算斐波那契数列前 20 项的和')">写代码：Fibonacci 前 20 项和</button>
+    </div>
+    <div id="input-area">
+        <input id="userInput" placeholder="输入消息，按 Enter 发送..." autofocus>
+        <button id="sendBtn">发送</button>
+    </div>
+</div>
+
+<!-- ====== 防骗检查页面 ====== -->
+<div id="fraud-page" class="page">
+    <textarea id="fraudInput" placeholder="粘贴二手交易信息，例如：
+iPhone 14 128GB 9成新，电池92%，箱说齐全，
+走闲鱼交易，价格3800元。"></textarea>
+    <div id="fraud-examples">
+        <button class="example-btn" onclick="useFraudExample(0)">正常示例</button>
+        <button class="example-btn" onclick="useFraudExample(1)">高仿诈骗</button>
+        <button class="example-btn" onclick="useFraudExample(2)">钓鱼链接</button>
+    </div>
+    <div id="fraud-actions">
+        <button id="fraudBtn" onclick="checkFraud()">开始检查</button>
+        <span id="fraudStatus" style="color:#a0a0c0;font-size:12px;"></span>
+    </div>
+    <div id="fraud-progress"></div>
+    <div id="fraud-result">等待输入二手信息...</div>
+</div>
+
+<script>
+// ====== 认证逻辑 ======
+let apiKey = sessionStorage.getItem('apiKey') || '';
+
+// 会话 ID：服务端按它隔离对话记忆（不同用户/浏览器互不串号）
+function genSessionId() {
+    return (window.crypto && crypto.randomUUID && crypto.randomUUID()) ||
+        's-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+}
+let sessionId = sessionStorage.getItem('sessionId') || genSessionId();
+sessionStorage.setItem('sessionId', sessionId);
+
+const loginOverlay = document.getElementById('login-overlay');
+const loginKey = document.getElementById('loginKey');
+const loginBtn = document.getElementById('loginBtn');
+const loginError = document.getElementById('login-error');
+
+function authHeaders(extra) {
+    return Object.assign(
+        { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + apiKey },
+        extra || {}
+    );
+}
+
+function updateUI() {
+    if (apiKey) {
+        loginOverlay.style.display = 'none';
+    } else {
+        loginOverlay.style.display = 'flex';
+        loginKey.focus();
+    }
+}
+
+loginBtn.addEventListener('click', () => {
+    apiKey = loginKey.value.trim();
+    if (apiKey) {
+        sessionStorage.setItem('apiKey', apiKey);
+        updateUI();
+        loadHistory();
+    }
+});
+loginKey.addEventListener('keydown', e => {
+    if (e.key === 'Enter') loginBtn.click();
+});
+
+updateUI();
+if (apiKey) loginKey.value = apiKey;
+
+// ====== 模式切换 ======
+function switchMode(mode) {
+    document.querySelectorAll('#mode-bar button').forEach(b => b.classList.remove('active'));
+    document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
+    if (mode === 'chat') {
+        document.getElementById('tab-chat').classList.add('active');
+        document.getElementById('chat-page').classList.add('active');
+        document.getElementById('userInput').focus();
+    } else {
+        document.getElementById('tab-fraud').classList.add('active');
+        document.getElementById('fraud-page').classList.add('active');
+    }
+}
+
+// ====== 对话功能 ======
+const chatBox = document.getElementById('chat');
+const input = document.getElementById('userInput');
+const sendBtn = document.getElementById('sendBtn');
+let sending = false;
+
+function addMsg(role, text, cls) {
+    const div = document.createElement('div');
+    div.className = 'msg ' + (cls || role);
+    div.textContent = text;
+    chatBox.appendChild(div);
+    chatBox.scrollTop = chatBox.scrollHeight;
+    return div;
+}
+
+function useExample(text) {
+    input.value = text;
+    input.focus();
+}
+
+// 新会话：换 sessionId + 清空界面（服务端记忆按新会话重新开始）
+document.getElementById('newSessionBtn').addEventListener('click', () => {
+    if (sending) return;
+    sessionId = genSessionId();
+    sessionStorage.setItem('sessionId', sessionId);
+    chatBox.textContent = '';
+    addMsg('ai', '已开启新会话。你好！我能计算、搜索、执行代码。试试问我问题吧！');
+    input.focus();
+});
+
+// 加载历史对话（刷新页面后恢复）
+async function loadHistory() {
+    if (!apiKey) return;
+    try {
+        const res = await fetch('/chat/history?session_id=' + encodeURIComponent(sessionId), {
+            headers: { 'Authorization': 'Bearer ' + apiKey },
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!data.ok || !data.messages || !data.messages.length) return;
+        chatBox.textContent = '';
+        for (const m of data.messages) {
+            if (m.role === 'user' || m.role === 'assistant') {
+                addMsg(m.role, m.content);
+            }
+        }
+    } catch (e) { /* 历史加载失败不影响新对话 */ }
+}
+
+async function send() {
+    const text = input.value.trim();
+    if (!text || sending) return;
+    sending = true;
+    input.value = '';
+    sendBtn.disabled = true;
+    addMsg('user', text);
+
+    try {
+        const res = await fetch('/chat', {
+            method: 'POST',
+            headers: authHeaders(),
+            body: JSON.stringify({ message: text, session_id: sessionId }),
+        });
+        if (res.status === 401) {
+            sessionStorage.removeItem('apiKey');
+            apiKey = '';
+            updateUI();
+            loginError.style.display = 'block';
+            sending = false;
+            sendBtn.disabled = false;
+            return;
+        }
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = '';
+        let finalDiv = null;
+
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buf += decoder.decode(value, { stream: true });
+            const lines = buf.split('\n');
+            buf = lines.pop() || '';
+
+            for (const line of lines) {
+                if (!line.startsWith('data: ')) continue;
+                try {
+                    const d = JSON.parse(line.slice(6));
+                    if (d.type === 'tool') {
+                        addMsg('tool', '工具：' + d.tool + '\n' + d.result, 'tool');
+                    } else if (d.type === 'delta') {
+                        finalDiv = finalDiv || addMsg('ai', '');
+                        finalDiv.textContent += d.content;
+                    } else if (d.type === 'final') {
+                        finalDiv = finalDiv || addMsg('ai', d.content);
+                        finalDiv.textContent = d.content;
+                    }
+                } catch (e) { /* 心跳/畸形行忽略 */ }
+            }
+            chatBox.scrollTop = chatBox.scrollHeight;
+        }
+    } catch (e) {
+        addMsg('ai', '错误：无法连接服务器');
+    }
+    sending = false;
+    sendBtn.disabled = false;
+    input.focus();
+}
+
+input.addEventListener('keydown', e => {
+    if (e.key === 'Enter') send();
+});
+sendBtn.addEventListener('click', send);
+
+// ====== 防骗检查 ======
+const fraudInput = document.getElementById('fraudInput');
+const fraudBtn = document.getElementById('fraudBtn');
+const fraudResult = document.getElementById('fraud-result');
+const fraudStatus = document.getElementById('fraudStatus');
+const fraudProgress = document.getElementById('fraud-progress');
+let checking = false;
+
+const FRAUD_EXAMPLES = [
+    'iPhone 14 128GB 9成新，电池健康92%，箱说齐全，无拆无修，走闲鱼平台交易，价格3800元。',
+    'iPhone 15 Pro Max 256GB，全新未拆封，只要2500！加微信私聊，先付款后发货，不放心可以先交200定金留货，仅剩最后2台。',
+    '这台笔记本 市场价 3000 元，现价 1500 元。点这里下单：http://taobao-deal.xyz/order，系统通知：订单异常请点击链接验证。',
+];
+
+function useFraudExample(i) {
+    fraudInput.value = FRAUD_EXAMPLES[i];
+    fraudInput.focus();
+}
+
+function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined && text !== null) node.textContent = text;
+    return node;
+}
+
+function renderProgress(phase) {
+    if (!phase) return;
+    let line = '';
+    if (phase.phase === 'rule_scan') {
+        line = phase.status === 'done'
+            ? '✓ 规则快路径扫描完成' + (phase.data ? `（${phase.data.alert_label}，命中 ${phase.data.hit_count} 条）` : '')
+            : '… 正在执行规则快路径扫描';
+    } else if (phase.phase === 'multi_agent') {
+        line = phase.status === 'done' ? '✓ 多 Agent 分析完成' : '… 正在调度多 Agent（search / analyze / audit）';
+    } else if (phase.phase === 'decompose') {
+        line = '✓ 任务拆解：' + (phase.detail || '');
+    } else if (phase.phase === 'subtask') {
+        line = '✓ 子任务完成：' + (phase.agent || '') + ' — ' + (phase.task || '');
+    } else if (phase.phase === 'summarize') {
+        line = phase.status === 'done' ? '✓ 汇总完成' : '… 正在汇总各 Agent 结果';
+    } else {
+        line = '· ' + (phase.phase || '');
+    }
+    const div = el('div', '', line);
+    fraudProgress.appendChild(div);
+    fraudProgress.scrollTop = fraudProgress.scrollHeight;
+}
+
+function renderCard(data) {
+    fraudResult.textContent = '';
+    const head = el('div', 'card-head');
+    head.appendChild(el('span', 'badge ' + (data.alert_level || 'none'), data.alert_label || '未知'));
+    head.appendChild(el('span', '', data.summary || ''));
+    fraudResult.appendChild(head);
+
+    if (data.quoted_price !== null && data.quoted_price !== undefined) {
+        fraudResult.appendChild(el('div', 'price-line', '卖家报价：' + data.quoted_price + ' 元'));
+    }
+
+    const hits = data.hits || [];
+    const hitSection = el('div', 'card-section');
+    hitSection.appendChild(el('div', 'title', '命中规则（' + hits.length + ' 条）'));
+    if (!hits.length) {
+        hitSection.appendChild(el('div', '', '未命中已知诈骗规则。'));
+    }
+    for (const h of hits) {
+        const item = el('div', 'hit-item ' + (h.risk || ''));
+        const label = { high: '高危', medium: '中危', low: '低危' }[h.risk] || h.risk;
+        item.appendChild(el('div', '', '[' + label + '] ' + h.rule));
+        item.appendChild(el('div', '', h.reason));
+        hitSection.appendChild(item);
+    }
+    fraudResult.appendChild(hitSection);
+
+    if (data.price_report) {
+        const sec = el('div', 'card-section');
+        sec.appendChild(el('div', 'title', '价格对比'));
+        const pre = el('div', '', data.price_report);
+        pre.style.whiteSpace = 'pre-wrap';
+        sec.appendChild(pre);
+        fraudResult.appendChild(sec);
+    }
+
+    const adviceSec = el('div', 'card-section');
+    adviceSec.appendChild(el('div', 'title', '建议'));
+    adviceSec.appendChild(el('div', '', data.advice || ''));
+    fraudResult.appendChild(adviceSec);
+
+    const llmSec = el('div', 'card-section');
+    llmSec.appendChild(el('div', 'title', '多 Agent 深度分析'));
+    llmSec.appendChild(el('div', 'llm-text', data.llm_report || (data.degraded ? 'LLM 暂不可用，已降级为规则快路径结论。' : '（无）')));
+    fraudResult.appendChild(llmSec);
+
+    if (data.degraded) {
+        fraudResult.appendChild(el('div', 'degraded-note', '已降级：LLM 多 Agent 分析暂不可用，以上为规则引擎与比价的确定性结论。'));
+    }
+}
+
+async function checkFraud() {
+    const text = fraudInput.value.trim();
+    if (!text || checking) return;
+
+    checking = true;
+    fraudBtn.disabled = true;
+    fraudStatus.textContent = '正在分析中...';
+    fraudProgress.textContent = '';
+    fraudResult.textContent = '正在检查...';
+
+    try {
+        const res = await fetch('/fraud/check', {
+            method: 'POST',
+            headers: authHeaders(),
+            body: JSON.stringify({ message: text }),
+        });
+        if (res.status === 401) {
+            sessionStorage.removeItem('apiKey');
+            apiKey = '';
+            updateUI();
+            checking = false;
+            fraudBtn.disabled = false;
+            fraudStatus.textContent = '';
+            return;
+        }
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = '';
+
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buf += decoder.decode(value, { stream: true });
+            const lines = buf.split('\n');
+            buf = lines.pop() || '';
+
+            for (const line of lines) {
+                if (!line.startsWith('data: ')) continue;
+                try {
+                    const d = JSON.parse(line.slice(6));
+                    if (d.type === 'phase') {
+                        renderProgress(d);
+                    } else if (d.type === 'final') {
+                        if (d.data) {
+                            renderCard(d.data);
+                        } else {
+                            fraudResult.textContent = d.content;
+                        }
+                        fraudStatus.textContent = '分析完成';
+                    } else if (d.type === 'done') {
+                        fraudStatus.textContent = '分析完成';
+                    } else if (d.type === 'error') {
+                        fraudResult.textContent = '错误：' + d.content;
+                        fraudStatus.textContent = '分析失败';
+                    }
+                } catch (e) { /* 心跳行忽略 */ }
+            }
+        }
+    } catch (e) {
+        fraudResult.textContent = '错误：无法连接服务器';
+        fraudStatus.textContent = '';
+    }
+    checking = false;
+    fraudBtn.disabled = false;
+}
+
+fraudInput.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && e.ctrlKey) checkFraud();
+});
+
+// 页面加载时恢复历史对话
+loadHistory();
+</script>
+</body>
+</html>

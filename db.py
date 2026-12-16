@@ -61,57 +61,68 @@ CREATE TABLE IF NOT EXISTS messages (
 class _Pool:
     """手写最小连接池。
 
-    数据结构：一个 queue.Queue 存空闲连接。
-      - acquire()：队列里有余位 → 直接拿；没有 → 新建一条（不超过上限）。
-      - release()：用完放回队列；放满说明闲得发慌 → 关掉这条（别白占资源）。
+    数据结构：一个 queue.Queue 存空闲连接 + 一个 BoundedSemaphore 限制并发借出数。
+      - acquire()：先抢一个许可（没有空闲许可就阻塞等待），再从空闲队列取连接；
+        队列为空就新建一条。这样并发连接数永远不会超过 max_connections。
+      - release()：用完放回队列；放满说明闲得发慌 → 关掉这条（别白占资源），
+        最后归还许可。
 
-    并发安全：queue.Queue 自带线程锁，acquire/release 天然安全。
+    之前只有 idle 队列的 maxsize 而没有借用上限——队列空了就无限新建，
+    max_connections 形同虚设，高并发下会把 MySQL 的 max_connections 打满。
+
+    并发安全：queue.Queue 自带线程锁，Semaphore 自带计数锁，天然安全。
     """
 
     def __init__(self, max_connections=5):
         self._max = max_connections
         self._idle = queue.Queue(maxsize=max_connections)
-        self._lock = threading.Lock()
-        self._created = 0
+        # 许可数 = 同时在外的连接上限（借出时 acquire，归还时 release）
+        self._permits = threading.BoundedSemaphore(max_connections)
 
     def _new(self) -> object:
-        conn = pymysql.connect(
+        return pymysql.connect(
             host=config.mysql_host,
             port=config.mysql_port,
             user=config.mysql_user,
             password=config.mysql_password,
             database=config.mysql_db,
             charset="utf8mb4",
-            autocommit=True,  # 教学演示：单条写入自动提交，不手动开事务
+            autocommit=True,  # 单条写自动提交；多语句事务在 save_message 里显式 BEGIN/COMMIT
             connect_timeout=5,
             cursorclass=DictCursor,
         )
-        with self._lock:
-            self._created += 1
-        return conn
 
     def acquire(self) -> object:
+        self._permits.acquire()
         try:
-            conn = self._idle.get_nowait()
-        except queue.Empty:
-            conn = self._new()
-        # 空闲连接可能已被 MySQL 超时断开——拿回来先 ping 一下，断了就重建连接。
-        # 注意：ping() 不带 reconnect 参数（pymysql 1.2+ 已弃用），连接死了会抛异常，
-        # 下面的 except 捕获后正好重建，效果一样。
-        try:
-            conn.ping()
-        except Exception:
-            with contextlib.suppress(Exception):
-                conn.close()
-            conn = self._new()
-        return conn
+            try:
+                conn = self._idle.get_nowait()
+            except queue.Empty:
+                conn = self._new()
+            # 空闲连接可能已被 MySQL 超时断开——拿回来先 ping 一下，断了就重建连接。
+            # 注意：ping() 不带 reconnect 参数（pymysql 1.2+ 已弃用），连接死了会抛异常，
+            # 下面的 except 捕获后正好重建，效果一样。
+            try:
+                conn.ping()
+            except Exception:
+                with contextlib.suppress(Exception):
+                    conn.close()
+                conn = self._new()
+            return conn
+        except BaseException:
+            # 建连失败也要归还许可，否则池子会被永久"借空"
+            self._permits.release()
+            raise
 
     def release(self, conn) -> None:
         try:
-            self._idle.put_nowait(conn)
-        except queue.Full:
-            with contextlib.suppress(Exception):
-                conn.close()
+            try:
+                self._idle.put_nowait(conn)
+            except queue.Full:
+                with contextlib.suppress(Exception):
+                    conn.close()
+        finally:
+            self._permits.release()
 
 
 _pool = _Pool()
@@ -140,27 +151,35 @@ def save_message(session_id: str, msg: dict) -> None:
 
     def _exec(conn) -> None:
         with conn.cursor() as cur:
-            # upsert 会话最后活跃时间（存在则更新，不存在则插入）
-            cur.execute(
-                "INSERT INTO sessions (session_id, updated_at) VALUES (%s, NOW()) "
-                "ON DUPLICATE KEY UPDATE updated_at = NOW()",
-                (session_id,),
-            )
-            cur.execute(
-                "INSERT INTO messages (session_id, role, content, tool_call_id, tool_calls) "
-                "VALUES (%s, %s, %s, %s, %s)",
-                (
-                    session_id,
-                    msg.get("role", ""),
-                    msg.get("content"),
-                    msg.get("tool_call_id"),
+            # 两条 SQL 要么都成功、要么都不做（显式事务）——
+            # 以前 autocommit 下第一条成功第二条失败会留下"有会话无消息"的脏状态
+            conn.begin()
+            try:
+                # upsert 会话最后活跃时间（存在则更新，不存在则插入）
+                cur.execute(
+                    "INSERT INTO sessions (session_id, updated_at) VALUES (%s, NOW()) "
+                    "ON DUPLICATE KEY UPDATE updated_at = NOW()",
+                    (session_id,),
+                )
+                cur.execute(
+                    "INSERT INTO messages (session_id, role, content, tool_call_id, tool_calls) "
+                    "VALUES (%s, %s, %s, %s, %s)",
                     (
-                        json.dumps(msg["tool_calls"], ensure_ascii=False)
-                        if msg.get("tool_calls")
-                        else None
+                        session_id,
+                        msg.get("role", ""),
+                        msg.get("content"),
+                        msg.get("tool_call_id"),
+                        (
+                            json.dumps(msg["tool_calls"], ensure_ascii=False)
+                            if msg.get("tool_calls")
+                            else None
+                        ),
                     ),
-                ),
-            )
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
 
     conn = _pool.acquire()
     try:
@@ -169,17 +188,22 @@ def save_message(session_id: str, msg: dict) -> None:
         _pool.release(conn)
 
 
-def load_messages(session_id: str) -> list[dict]:
-    """按时间序读出整个会话（不含 system——由 ConversationMemory 自己加第一页）。"""
+def load_messages(session_id: str, limit: int = 200) -> list[dict]:
+    """按时间序读出会话最近 limit 条消息（不含 system——由 ConversationMemory 自己加）。
+
+    会话聊得越久行数越多——不加 LIMIT 全量读回来再被内存滑动窗口裁掉，
+    白白拖慢首次加载。这里倒序取最近 limit 条，再翻回时间正序返回。
+    """
     conn = _pool.acquire()
     try:
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT role, content, tool_call_id, tool_calls FROM messages "
-                "WHERE session_id = %s AND role <> 'system' ORDER BY created_at, id",
-                (session_id,),
+                "WHERE session_id = %s AND role <> 'system' "
+                "ORDER BY created_at DESC, id DESC LIMIT %s",
+                (session_id, limit),
             )
-            rows = cur.fetchall()
+            rows = cur.fetchall()[::-1]
     finally:
         _pool.release(conn)
 

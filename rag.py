@@ -13,6 +13,8 @@ os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
 import json
 import pickle  # 仅用于兼容迁移旧版 meta.pkl，新数据一律写 JSON
 import re
+import threading
+import uuid
 
 import faiss
 import numpy as np
@@ -67,54 +69,92 @@ class VectorRAG:
         # 持久化路径
         self.data_dir = data_dir
         os.makedirs(data_dir, exist_ok=True)
+        # 并发锁：server 用 asyncio.to_thread 并发调 ingest/retrieve/clear，
+        # FAISS 索引和 chunks 列表不是线程安全的——加可重入锁串行化访问
+        self._lock = threading.RLock()
 
     def _ensure_loaded(self) -> None:
         """首次需要时才加载 embedding 模型 + FAISS 索引 + 硬盘数据"""
-        if self.model is not None:
-            return
-        logger.info("正在加载 embedding 模型：%s ...", self.model_name)
-        self.model = _load_embedding_model(self.model_name)
-        self.dim = self.model.get_embedding_dimension()  # 512（bge-small-zh）
-        self.index = faiss.IndexFlatL2(self.dim)
-        # 尝试从硬盘加载已有数据
-        self._load()
+        with self._lock:
+            if self.model is not None:
+                return
+            logger.info("正在加载 embedding 模型：%s ...", self.model_name)
+            self.model = _load_embedding_model(self.model_name)
+            self.dim = self.model.get_embedding_dimension()  # 512（bge-small-zh）
+            self.index = faiss.IndexFlatL2(self.dim)
+            # 尝试从硬盘加载已有数据
+            self._load()
+
+    # 分块参数：长段落按滑动窗口切分（带重叠），避免直接截断丢掉后半段内容
+    _CHUNK_SIZE = 1000
+    _CHUNK_OVERLAP = 100
+    _MIN_CHUNK_LEN = 30
+
+    @classmethod
+    def _split_chunks(cls, text: str) -> list[str]:
+        """按空行分段；过长段落用重叠滑动窗口切成多块（不再静默截断丢内容）"""
+        chunks = []
+        for para in re.split(r"\n\s*\n", text.strip()):
+            para = para.strip()
+            if len(para) < cls._MIN_CHUNK_LEN:
+                continue
+            if len(para) <= cls._CHUNK_SIZE:
+                chunks.append(para)
+                continue
+            step = cls._CHUNK_SIZE - cls._CHUNK_OVERLAP
+            for start in range(0, len(para), step):
+                piece = para[start : start + cls._CHUNK_SIZE]
+                if len(piece) >= cls._MIN_CHUNK_LEN:
+                    chunks.append(piece)
+                if start + cls._CHUNK_SIZE >= len(para):
+                    break
+        return chunks
 
     def ingest(self, text: str, source: str = "上传文件") -> int:
         """切块 → 向量化 → 存进 FAISS → 保存到硬盘"""
-        self._ensure_loaded()
-        paragraphs = re.split(r"\n\s*\n", text.strip())
-        new_chunks = []
+        with self._lock:
+            self._ensure_loaded()
+            new_chunks = self._split_chunks(text)
 
-        for para in paragraphs:
-            para = para.strip()
-            if len(para) > 30:
-                new_chunks.append(para[:1000])
+            if not new_chunks:
+                return 0
 
-        if not new_chunks:
-            return 0
+            # 把文字变成向量
+            vectors = self.model.encode(new_chunks)
+            # vectors.shape = (块数, 512)
 
-        # 把文字变成向量
-        vectors = self.model.encode(new_chunks)
-        # vectors.shape = (块数, 384)
+            # 加进 FAISS 索引
+            self.index.add(vectors.astype(np.float32))
 
-        # 加进 FAISS 索引
-        self.index.add(vectors.astype(np.float32))
+            # 记录原文和来源
+            for chunk in new_chunks:
+                self.chunks.append(chunk)
+                self.sources.append(source)
 
-        # 记录原文和来源
-        for chunk in new_chunks:
-            self.chunks.append(chunk)
-            self.sources.append(source)
+            # 保存到硬盘（重启不丢）
+            self._save()
+            # 知识库变了 → 让旧的 Redis 检索缓存全部失效（版本号自增，key 自动换前缀）
+            self._bump_cache_version()
 
-        # 保存到硬盘（重启不丢）
-        self._save()
+            logger.info(
+                "RAG 入库：%d 个新文档块（来源：%s），当前共 %d 块",
+                len(new_chunks),
+                source,
+                len(self.chunks),
+            )
+            return len(new_chunks)
 
-        logger.info(
-            "RAG 入库：%d 个新文档块（来源：%s），当前共 %d 块",
-            len(new_chunks),
-            source,
-            len(self.chunks),
-        )
-        return len(new_chunks)
+    # 缓存版本 key：写入时存随机 token，检索 key 里带上版本——
+    # 入库/清空后换 token，旧缓存立刻失效（不必扫描删除所有 rag:* 键）
+    _CACHE_VERSION_KEY = "rag:index_version"
+
+    def _cache_key(self, query: str, top_k: int, distance_threshold: float) -> str:
+        version = cache_get(self._CACHE_VERSION_KEY) or "v0"
+        return f"rag:{version}:{query}:{top_k}:{distance_threshold}"
+
+    def _bump_cache_version(self) -> None:
+        # ttl=None → 永不过期：版本号本身过期会导致旧 key 复活
+        cache_set(self._CACHE_VERSION_KEY, uuid.uuid4().hex[:12], ttl=None)
 
     def retrieve(self, query: str, top_k: int = 3, distance_threshold: float = 1.1) -> list[str]:
         """问题 → 向量 → FAISS 找最近的几个 → 距离过滤 → 返回原文
@@ -123,52 +163,60 @@ class VectorRAG:
         1.1 是按 bge-small-zh 调过的经验值——同主题中文距离约 0.6~1.0，
         不相关主题通常 > 1.2。
         """
-        self._ensure_loaded()
+        with self._lock:
+            self._ensure_loaded()
 
-        # ---- Redis 缓存（Day 56）：同样的 query 在 TTL 内直接命中，跳过编码+检索 ----
-        cache_key = f"rag:{query}:{top_k}:{distance_threshold}"
-        cached = cache_get(cache_key)
-        if cached is not None:
-            logger.debug("RAG 缓存命中：%r", query)
-            return cached
+            # ---- Redis 缓存（Day 56）：同样的 query 在 TTL 内直接命中，跳过编码+检索 ----
+            cache_key = self._cache_key(query, top_k, distance_threshold)
+            cached = cache_get(cache_key)
+            if cached is not None:
+                logger.debug("RAG 缓存命中：%r", query)
+                return cached
 
-        if self.index.ntotal == 0:
-            return []
+            if self.index.ntotal == 0:
+                return []
 
-        query_vec = self.model.encode([query]).astype(np.float32)
+            query_vec = self.model.encode([query]).astype(np.float32)
 
-        k = min(top_k, self.index.ntotal)
-        distances, indices = self.index.search(query_vec, k)
+            k = min(top_k, self.index.ntotal)
+            distances, indices = self.index.search(query_vec, k)
 
-        results = []
-        for i, idx in enumerate(indices[0]):
-            if idx >= 0 and idx < len(self.chunks):
-                dist = round(float(distances[0][i]), 4)
-                if dist > distance_threshold:
-                    continue  # 距离太远——不相关内容，跳过
-                src = self.sources[idx]
-                results.append(f"[来源：{src}] (相关度：{dist})\n{self.chunks[idx]}")
+            results = []
+            for i, idx in enumerate(indices[0]):
+                if idx >= 0 and idx < len(self.chunks):
+                    dist = round(float(distances[0][i]), 4)
+                    if dist > distance_threshold:
+                        continue  # 距离太远——不相关内容，跳过
+                    src = self.sources[idx]
+                    results.append(f"[来源：{src}] (相关度：{dist})\n{self.chunks[idx]}")
 
-        # 只缓存非空结果——空结果不缓存，避免知识库更新后旧"查无此物"在 TTL 内残留
-        if results:
-            cache_set(cache_key, results)
+            # 只缓存非空结果——空结果不缓存，避免知识库更新后旧"查无此物"在 TTL 内残留
+            if results:
+                cache_set(cache_key, results)
 
-        # DEBUG：检索细节，平时不看，调阈值/查"为什么没搜到"时开 DEBUG 看
-        logger.debug("RAG 检索：query=%r，命中 %d/%d 条", query, len(results), k)
-        return results
+            # DEBUG：检索细节，平时不看，调阈值/查"为什么没搜到"时开 DEBUG 看
+            logger.debug("RAG 检索：query=%r，命中 %d/%d 条", query, len(results), k)
+            return results
 
     def _save(self) -> None:
-        """保存到硬盘——FAISS 索引 + 文档元数据。
+        """保存到硬盘——FAISS 索引 + 文档元数据（临时文件 + 原子替换）。
 
         元数据用 JSON 而不是 pickle：pickle.load 反序列化不可信文件可执行任意代码
         （RCE 面），而 chunks/sources 只是纯字符串列表，JSON 完全够用且安全。
+
+        原子写：先写 .tmp 再 os.replace。直接覆盖时若进程在写中途崩溃，
+        会留下半截 index/meta——两者还可能版本错位（索引多一块、元数据少一块）。
         """
         idx_path = os.path.join(self.data_dir, "faiss.index")
         meta_path = os.path.join(self.data_dir, "meta.json")
+        tmp_idx = idx_path + ".tmp"
+        tmp_meta = meta_path + ".tmp"
 
-        faiss.write_index(self.index, idx_path)
-        with open(meta_path, "w", encoding="utf-8") as f:
+        faiss.write_index(self.index, tmp_idx)
+        with open(tmp_meta, "w", encoding="utf-8") as f:
             json.dump({"chunks": self.chunks, "sources": self.sources}, f, ensure_ascii=False)
+        os.replace(tmp_idx, idx_path)
+        os.replace(tmp_meta, meta_path)
         logger.debug("RAG 索引已保存到 %s", self.data_dir)
 
     def _load(self) -> None:
@@ -217,20 +265,23 @@ class VectorRAG:
 
     def clear(self) -> None:
         """清空全部——内存 + 硬盘"""
-        self._ensure_loaded()
-        self.chunks = []
-        self.sources = []
-        self.index = faiss.IndexFlatL2(self.dim)
+        with self._lock:
+            self._ensure_loaded()
+            self.chunks = []
+            self.sources = []
+            self.index = faiss.IndexFlatL2(self.dim)
 
-        idx_path = os.path.join(self.data_dir, "faiss.index")
-        for meta_path in (
-            os.path.join(self.data_dir, "meta.json"),
-            os.path.join(self.data_dir, "meta.pkl"),
-        ):
-            if os.path.exists(meta_path):
-                os.remove(meta_path)
-        if os.path.exists(idx_path):
-            os.remove(idx_path)
+            idx_path = os.path.join(self.data_dir, "faiss.index")
+            for meta_path in (
+                os.path.join(self.data_dir, "meta.json"),
+                os.path.join(self.data_dir, "meta.pkl"),
+            ):
+                if os.path.exists(meta_path):
+                    os.remove(meta_path)
+            if os.path.exists(idx_path):
+                os.remove(idx_path)
+            # 清空同样让检索缓存失效
+            self._bump_cache_version()
 
 
 # 全局实例

@@ -113,3 +113,19 @@ class TestFileOutput:
         # 验证 Formatter 格式生效：级别 + 模块名都在
         assert "[INFO]" in content
         assert "agent.test_file" in content
+
+    def test_request_id_in_log_line(self, temp_log_dir):
+        """请求级追踪 ID：contextvar 设值后，同上下文的所有日志自动带上 [rid]"""
+        from logger import request_id_var
+
+        token = request_id_var.set("req12345")
+        try:
+            get_logger("test_rid").info("带请求ID的日志")
+        finally:
+            request_id_var.reset(token)
+
+        log_file = os.path.join(str(temp_log_dir), "agent.log")
+        with open(log_file, encoding="utf-8") as f:
+            content = f.read()
+        assert "[req12345]" in content
+        assert "带请求ID的日志" in content

@@ -19,19 +19,21 @@ Day 37 升级：Agent 创建交给 AgentFactory，Orchestrator 不再自己拼�
 """
 
 import asyncio
+import contextlib
 import json
 
-from openai import OpenAI
-
+from agent import shared_client
 from agent_factory import AgentFactory
 from config import config
 from logger import get_logger
 
 logger = get_logger(__name__)
 
-# 模块级共享 LLM client——Orchestrator 每请求都会新建（server /orchestrate、
-# /fraud/check 各一个），若每次再各建一个 OpenAI() 就是连接池浪费。这里全局共享。
-_llm_client = OpenAI(api_key=config.api_key, base_url=config.base_url)
+# 全进程共享的 LLM client（与 Agent / server 同一个连接池）
+_llm_client = shared_client
+
+# 汇总时每个子 Agent 结果最多传入的字符数——防止三路搜索结果把 prompt 撑爆
+_MAX_RESULT_CHARS = 3000
 
 # ====== 专家 Agent 描述（给 LLM 拆任务看的） ======
 # 工具分配已移到 agent_factory.py 的 AGENT_BLUEPRINTS 中管理
@@ -88,20 +90,30 @@ class Orchestrator:
     # 主流程
     # ====================================================================
 
-    async def run(self, user_input: str, extra_context: str = "") -> str:
+    async def run(self, user_input: str, extra_context: str = "", on_event=None) -> str:
         """主入口：拆 → 派 → 合
 
         参数：
             user_input: 用户输入
             extra_context: 附加到每个子任务的上下文（如原始文本），确保子 Agent 不丢信息
+            on_event: 可选进度回调（同步函数）——接收阶段事件 dict，用于 SSE 实时进度
         """
+
+        def _emit(event: dict) -> None:
+            if on_event is not None:
+                # 进度回调失败不影响主流程
+                with contextlib.suppress(Exception):
+                    on_event(event)
+
         logger.info("Orchestrator 收到任务：%s", user_input[:80])
 
         # 1. 拆
         subtasks = await self.decompose(user_input)
         if not subtasks:
             logger.info("任务无需拆解，使用默认 Agent 直接回答")
-            agent = self.factory.get("default")
+            _emit({"phase": "decompose", "status": "done", "detail": "无需拆解，直接回答"})
+            # 用 spawn 拿全新实例：有状态 Agent 不能跨请求共享记忆
+            agent = self.factory.spawn("default")
             return await asyncio.to_thread(agent.chat, user_input)
 
         # 注入额外上下文，确保子 Agent 拿到完整信息
@@ -109,6 +121,14 @@ class Orchestrator:
             for t in subtasks:
                 t["task"] = f"原始信息：\n{extra_context}\n\n子任务：{t['task']}"
 
+        _emit(
+            {
+                "phase": "decompose",
+                "status": "done",
+                "detail": f"拆解为 {len(subtasks)} 个子任务",
+                "agents": [t["agent"] for t in subtasks],
+            }
+        )
         logger.info(
             "拆解为 %d 个子任务：%s",
             len(subtasks),
@@ -116,11 +136,34 @@ class Orchestrator:
         )
 
         # 2. 派（并行）
-        results = await self.dispatch(subtasks)
+        results = await self.dispatch(subtasks, on_event=_emit)
 
         # 3. 合
+        _emit({"phase": "summarize", "status": "running"})
         final = await self.summarize(user_input, subtasks, results)
+        _emit({"phase": "summarize", "status": "done"})
         return final
+
+    async def _complete(self, messages: list[dict], temperature: float) -> str | None:
+        """非流式调用 LLM——主模型失败自动降级到备用模型（与 Agent.call_llm 一致）。"""
+        models = [config.primary_model]
+        if config.backup_model and config.backup_model != config.primary_model:
+            models.append(config.backup_model)
+        for model_name in models:
+            try:
+                response = await asyncio.to_thread(
+                    lambda m=model_name: self.llm_client.chat.completions.create(
+                        model=m,
+                        messages=messages,
+                        temperature=temperature,
+                        timeout=config.llm_timeout,  # 模型卡死时不再永久挂起
+                    )
+                )
+                return response.choices[0].message.content
+            except Exception as e:
+                logger.warning("Orchestrator 模型 %s 调用失败：%s，尝试降级...", model_name, e)
+        logger.error("Orchestrator 所有模型均调用失败：%s", " → ".join(models))
+        return None
 
     # ====================================================================
     # 步骤 1：拆任务
@@ -135,23 +178,17 @@ class Orchestrator:
         agent_list = "\n".join(f"- {name}: {desc}" for name, desc in AGENT_DESCRIPTIONS.items())
         system_prompt = DECOMPOSE_SYSTEM.format(agent_list=agent_list)
 
-        try:
-            response = await asyncio.to_thread(
-                lambda: self.llm_client.chat.completions.create(
-                    model=config.primary_model,
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_input},
-                    ],
-                    temperature=0.3,  # 低温度 = 更确定性的拆解结果
-                    timeout=config.llm_timeout,  # 模型卡死时不再永久挂起
-                )
-            )
-            content = response.choices[0].message.content
-            return self._parse_decompose_result(content)
-        except Exception as e:
-            logger.warning("任务拆解失败：%s，将直接回答", e)
+        content = await self._complete(
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_input},
+            ],
+            temperature=0.3,  # 低温度 = 更确定性的拆解结果
+        )
+        if content is None:
+            logger.warning("任务拆解失败，将直接回答")
             return []
+        return self._parse_decompose_result(content)
 
     def _parse_decompose_result(self, content: str) -> list[dict]:
         """解析 LLM 返回的 JSON——做好最坏打算"""
@@ -179,22 +216,35 @@ class Orchestrator:
     # 步骤 2：并行分派
     # ====================================================================
 
-    async def dispatch(self, subtasks: list[dict]) -> list[dict]:
+    async def dispatch(self, subtasks: list[dict], on_event=None) -> list[dict]:
         """并行分派子任务给各个专家 Agent。
 
         每个子任务跑在独立线程里——LLM API 调用是 I/O 密集，
         线程池并发足够发挥并行优势。
+        on_event: 可选进度回调，每个子任务完成时推一条事件。
         """
 
         async def run_one(item):
             agent_name = item["agent"]
             task = item["task"]
-            agent = self.factory.get(agent_name)
+            # 每个子任务独立实例：并行子任务同类型时不能共用一份记忆
+            agent = self.factory.spawn(agent_name)
             try:
                 result = await asyncio.to_thread(agent.chat, task)
             except Exception as e:
                 logger.error("[%s] 子任务执行失败：%s", agent_name, e)
                 result = f"执行失败：{e}"
+            if on_event is not None:
+                with contextlib.suppress(Exception):
+                    on_event(
+                        {
+                            "phase": "subtask",
+                            "status": "done",
+                            "agent": agent_name,
+                            "task": task[:60],
+                            "result_preview": str(result)[:120],
+                        }
+                    )
             return {"agent": agent_name, "task": task, "result": result}
 
         tasks = [run_one(item) for item in subtasks]
@@ -209,28 +259,26 @@ class Orchestrator:
         """调 LLM 汇总所有子 Agent 的结果"""
         context_parts = []
         for r in results:
-            context_parts.append(f"【{r['agent']}】\n任务：{r['task']}\n结果：{r['result']}")
+            result_text = r["result"]
+            if len(result_text) > _MAX_RESULT_CHARS:
+                result_text = result_text[:_MAX_RESULT_CHARS] + "\n...(结果过长，已截断)"
+            context_parts.append(f"【{r['agent']}】\n任务：{r['task']}\n结果：{result_text}")
         context = "\n\n".join(context_parts)
 
-        try:
-            response = await asyncio.to_thread(
-                lambda: self.llm_client.chat.completions.create(
-                    model=config.primary_model,
-                    messages=[
-                        {"role": "system", "content": SUMMARIZE_SYSTEM},
-                        {
-                            "role": "user",
-                            "content": f"用户问题：{user_input}\n\n专家分析结果：\n{context}",
-                        },
-                    ],
-                    temperature=0.7,
-                    timeout=config.llm_timeout,  # 模型卡死时不再永久挂起
-                )
-            )
-            return response.choices[0].message.content
-        except Exception as e:
-            logger.error("汇总失败：%s，返回原始结果", e)
+        content = await self._complete(
+            [
+                {"role": "system", "content": SUMMARIZE_SYSTEM},
+                {
+                    "role": "user",
+                    "content": f"用户问题：{user_input}\n\n专家分析结果：\n{context}",
+                },
+            ],
+            temperature=0.7,
+        )
+        if content is None:
+            logger.error("汇总失败，返回原始结果")
             return f"汇总失败，以下是各专家的原始分析：\n\n{context}"
+        return content
 
 
 # ====== Day 38 端到端测试 ======

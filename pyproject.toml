@@ -29,3 +29,12 @@ ignore = [
 [tool.ruff.format]
 quote-style = "double"
 indent-style = "space"
+
+[tool.coverage.run]
+source = ["."]
+omit = [
+    "tests/*",
+    "deepseek-harness/*",
+    "day1.py",
+    "eval_dataset.py",
+]

@@ -118,6 +118,24 @@ class AgentFactory:
         )
         return agent
 
+    def spawn(self, agent_type: str) -> Agent:
+        """按蓝图新建一个全新的 Agent 实例（不读缓存、不写缓存）。
+
+        为什么需要它？
+        Agent 是【有状态】的——自带 ConversationMemory 和 SessionGuard。
+        factory.get() 的缓存适合"无状态配置"，但把同一个有状态 Agent 交给
+        并行的多个子任务（Orchestrator.dispatch 用 asyncio.gather 并发跑）
+        会让两个线程同时写同一本记忆 → 上下文串台 + 竞态。
+        所以：需要并发隔离时用 spawn()（每次新建）；单例复用才用 get()。
+        """
+        blueprint = AGENT_BLUEPRINTS.get(agent_type)
+        if blueprint is None:
+            logger.warning("未知 Agent 类型 '%s'，回退到 default", agent_type)
+            blueprint = AGENT_BLUEPRINTS["default"]
+            agent_type = "default"
+        logger.debug("为一次性任务新建 Agent：%s", agent_type)
+        return self._build_from_blueprint(agent_type, blueprint)
+
     # ====================================================================
     # 自定义 Agent
     # ====================================================================

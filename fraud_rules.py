@@ -250,6 +250,25 @@ _RULES = [
 # ====================================================================
 
 
+def collect_hits(text: str) -> list[dict]:
+    """收集所有命中的规则（结构化结果）——不生成文案。
+
+    供确定性的"规则快路径"、评测脚本、审计接口复用；
+    check_fraud_risk() 仍是给 LLM 工具调用的格式化文本版。
+    """
+    if not text or not text.strip():
+        return []
+    hits = []
+    for rule_func in _RULES:
+        result = rule_func(text)
+        if result is not None:
+            hits.append(result)
+    # 按风险等级排序：high → medium → low
+    risk_order = {"high": 0, "medium": 1, "low": 2}
+    hits.sort(key=lambda h: risk_order.get(h["risk"], 99))
+    return hits
+
+
 def check_fraud_risk(text: str) -> str:
     """扫描文本中所有诈骗/风险信号，返回格式化的风险评估报告。
 
@@ -264,18 +283,10 @@ def check_fraud_risk(text: str) -> str:
     if not text or not text.strip():
         return "【风险评估】输入为空，无法检查。"
 
-    hits = []
-    for rule_func in _RULES:
-        result = rule_func(text)
-        if result is not None:
-            hits.append(result)
+    hits = collect_hits(text)
 
     if not hits:
         return "【风险评估】未检测到已知诈骗模式。但仍需保持警惕——新骗术可能不在规则库中。"
-
-    # 按风险等级排序：high → medium → low
-    risk_order = {"high": 0, "medium": 1, "low": 2}
-    hits.sort(key=lambda h: risk_order.get(h["risk"], 99))
 
     # 统计
     high_count = sum(1 for h in hits if h["risk"] == "high")

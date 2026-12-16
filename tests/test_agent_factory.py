@@ -209,3 +209,32 @@ class TestAgentFactoryBlueprint:
         factory = AgentFactory()
         agent = factory.get(agent_type)
         assert agent.allowed_tools == expected_tools
+
+
+class TestAgentFactorySpawn:
+    """spawn()：为并发子任务造全新实例——有状态对象不能共享"""
+
+    def test_spawn_returns_fresh_instance(self):
+        from agent_factory import AgentFactory
+
+        factory = AgentFactory()
+        a1 = factory.spawn("search")
+        a2 = factory.spawn("search")
+        assert a1 is not a2
+        assert a1.memory is not a2.memory
+        assert a1.allowed_tools == ["web_search", "search_docs"]
+
+    def test_spawn_does_not_use_or_fill_cache(self):
+        from agent_factory import AgentFactory
+
+        factory = AgentFactory()
+        cached = factory.get("search")
+        fresh = factory.spawn("search")
+        assert fresh is not cached
+        assert factory.list_cached() == ["search"]  # spawn 不碰缓存
+
+    def test_spawn_unknown_falls_back_to_default(self):
+        from agent_factory import AgentFactory
+
+        agent = AgentFactory().spawn("no_such_agent")
+        assert agent.name == "default"

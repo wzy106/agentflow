@@ -21,6 +21,7 @@ import asyncio
 #
 # 课程归属：操作系统（并发/进程间通信）→ 大二下
 import sys
+import uuid
 
 # 输出截断上限：print 大量数据（如 print("x"*10**9)）会被截断，避免结果撑爆内存/刷屏。
 # 注意：communicate() 仍会一次性读入全部输出后才截断——真正的防 OOM 需要容器级
@@ -136,6 +137,28 @@ async def _run_subprocess(code: str, timeout: int) -> str:
         return f"错误：{e}"
 
 
+async def _remove_docker_container(container_name: str) -> None:
+    """强制删除仍在运行的容器——超时兜底用。
+
+    坑：proc.kill() 杀的是宿主机上的 docker CLI 客户端进程，
+    docker run --rm 是"前台挂载"模式，CLI 被杀后容器会在后台继续跑
+    （死循环代码仍占 CPU，直到自然结束才被 --rm 清掉）。
+    所以超时后必须按容器名 docker rm -f 才能真正停掉它。
+    """
+    try:
+        rm = await asyncio.create_subprocess_exec(
+            "docker",
+            "rm",
+            "-f",
+            container_name,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await asyncio.wait_for(rm.wait(), timeout=5)
+    except Exception:
+        pass
+
+
 async def _run_docker(code: str, timeout: int) -> str:
     """Docker 容器执行——真正的权限隔离（Day 56）。
 
@@ -145,12 +168,16 @@ async def _run_docker(code: str, timeout: int) -> str:
       --cpus=0.5      → CPU 配额（防死循环占满所有核）
       --pids-limit=50 → 进程数上限（防 fork 炸弹）
       --rm            → 运行完即删容器（不留垃圾）
+      --name          → 固定容器名，超时可 docker rm -f 精确停止
       固定镜像        → 无宿主文件系统、无宿主环境变量，天然隔离
     """
+    container_name = f"af-exec-{uuid.uuid4().hex[:12]}"
     cmd = [
         "docker",
         "run",
         "--rm",
+        "--name",
+        container_name,
         "--network=none",
         "--memory=128m",
         "--cpus=0.5",
@@ -183,8 +210,12 @@ async def _run_docker(code: str, timeout: int) -> str:
                 await proc.wait()
             except Exception:
                 pass
+        # 关键：杀掉 CLI 之后，容器本身还活着——按名字强制删掉
+        await _remove_docker_container(container_name)
         return f"错误：代码执行超时（>{timeout}秒）"
     except Exception as e:
+        if proc is not None:
+            await _remove_docker_container(container_name)
         return f"错误：{e}"
 
 

@@ -136,3 +136,43 @@ class TestSearchDocs:
         clean_rag.ingest("AgentFlow 支持计算、搜索和代码执行功能", "功能介绍")
         result = search_docs("这个项目能做什么")
         assert len(result) > 0
+
+
+class TestExecuteRetryPolicy:
+    """重试策略：只有瞬时故障才重试，确定性错误立刻失败"""
+
+    def test_non_retryable_error_not_retried(self):
+        from tools import _schemas, _tools, execute, register
+
+        calls = []
+
+        def bad_tool(x):
+            calls.append(x)
+            raise ValueError("参数错误")
+
+        register("bad_tool", "测试", {"x": {"type": "string", "description": "x"}}, bad_tool)
+        try:
+            result = execute("bad_tool", x="1")
+            assert "执行失败" in result
+            assert len(calls) == 1  # 参数错误重试也是白费
+        finally:
+            del _tools["bad_tool"]
+            _schemas[:] = [s for s in _schemas if s["function"]["name"] != "bad_tool"]
+
+    def test_transient_error_retried_three_times(self):
+        from tools import _schemas, _tools, execute, register
+
+        calls = []
+
+        def flaky_tool(x):
+            calls.append(x)
+            raise ConnectionError("网络抖动")
+
+        register("flaky_tool", "测试", {"x": {"type": "string", "description": "x"}}, flaky_tool)
+        try:
+            result = execute("flaky_tool", x="1")
+            assert "重试 3 次" in result
+            assert len(calls) == 3  # 瞬时故障值得再试试
+        finally:
+            del _tools["flaky_tool"]
+            _schemas[:] = [s for s in _schemas if s["function"]["name"] != "flaky_tool"]

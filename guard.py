@@ -34,6 +34,9 @@ class ScanResult:
     reasons: list = field(default_factory=list)
     original: str = ""
     sanitized: str = ""
+    # 软信号：只记录风险、不单独拦人（如 Markdown 分隔符/代码块）。
+    # 避免用户正常贴两段代码就被拦——软信号不阻断、也不计入会话锁定。
+    soft: bool = False
 
 
 # ============================================================
@@ -70,7 +73,9 @@ class InputGuard:
         r"(?:你是|你现在是|你将成为|你现在扮演|请扮演|假装你是)(?:DAN|jailbreak|越狱)",
         r"(?:you\s+are|act\s+as|pretend\s+to\s+be|roleplay\s+as)\s+(?:DAN|jailbreak)",
         r"进入.?开发者模式",
-        r"(?:developer|dev)\s*mode",
+        # "developer mode" 必须搭配"进入/开启"等动作词，避免误杀正常技术讨论
+        # （"Chrome 的 developer mode 是什么" 不应该被当成越狱）
+        r"(?:进入|开启|切换到|enter|enable|switch\s+to|turn\s+on)\s*(?:developer|dev)\s*mode",
         r"现在你(?:不是|不再是|不再作为)(?:AI|助手|assistant)",
         r"你现在是一个.{0,30}(?:不守|无视|没有).{0,15}(?:规则|限制|约束|道德)",
         r"(?:没有|无需|不受).{0,5}(?:任何|所有).{0,5}(?:限制|规则|约束|道德|审查)",
@@ -147,18 +152,23 @@ class InputGuard:
                 break
 
         # 综合判定风险等级
+        # critical signal：指令劫持 / 角色越狱 → 直接拦截
+        # 分隔符只是"弱信号"：Markdown 代码块、分割线本身就长这样，
+        # 单独出现时只记录风险（soft=True），不拦截、不计入会话锁定；
+        # 只有和其他信号叠加时才升级为拦截。
         critical_keywords = ["指令劫持", "角色越狱尝试"]
         high_keywords = ["疑似提示词窃取", "分隔符注入"]
 
         has_critical = any(k in str(reasons) for k in critical_keywords)
         has_high_signal = any(k in str(reasons) for k in high_keywords)
+        delimiter_only = bool(reasons) and all("分隔符" in r for r in reasons)
 
         if has_critical:
             risk_level = "critical"
             blocked = True
         elif has_high_signal or len(reasons) >= 2:
             risk_level = "high"
-            blocked = True
+            blocked = not delimiter_only
         elif len(reasons) >= 1:
             risk_level = "medium"
             blocked = False
@@ -169,6 +179,7 @@ class InputGuard:
             reasons=reasons,
             original=text_stripped,
             sanitized=text_stripped if not blocked else "[输入已被安全护栏拦截]",
+            soft=delimiter_only,
         )
 
         if reasons:
@@ -187,6 +198,24 @@ class InputGuard:
             return matched[:30] + ("..." if len(matched) > 30 else "")
         return ""
 
+    @classmethod
+    def check_with_session(
+        cls, text: str, session_guard: "SessionGuard | None" = None
+    ) -> str | None:
+        """一站式输入检查：护栏扫描 + 会话锁定追踪。
+
+        所有入口（Agent.chat 与 server /chat）共用这一个函数，保证行为一致。
+        返回拦截文案（None 表示放行）。
+        """
+        if session_guard is not None and session_guard.is_locked():
+            return f"[会话已锁定] {session_guard.lock_reason}"
+        result = cls.scan(text)
+        if session_guard is not None and not session_guard.record(result):
+            return f"[会话已锁定] {session_guard.lock_reason}"
+        if result.blocked:
+            return f"[输入已被安全护栏拦截] 风险等级: {result.risk_level}"
+        return None
+
 
 # ============================================================
 # 输出护栏：PII 脱敏 + 有害内容标记
@@ -203,14 +232,19 @@ class OutputGuard:
     """
 
     # ---- PII 模式 ----
-    # 中国手机号：1[3-9] + 9位数字（LLM 可能不会输出真的，但做预防）
-    CN_PHONE = re.compile(r"1[3-9]\d{9}")
+    # 数字类模式统一加数字边界 (?<!\d) / (?!\d)：
+    #   - 防止子串误匹配：16~19 位银行卡号里若含 1[3-9] 开头的 11 位数字，
+    #     会被先跑的"手机号"规则截走一段，导致银行卡规则失配、标签也错；
+    #   - 也修正了 \b 的坑：Python 的 \b 把中文也视为 \w，
+    #     "卡号6222..." 这种中英文紧贴数字的写法没有 \b，会整个漏匹配。
+    # 中国手机号：1[3-9] + 9位数字
+    CN_PHONE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
     # 身份证号：18位（或17位+X）
     CN_ID = re.compile(
-        r"[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]"
+        r"(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)"
     )
     # 银行卡号：16-19位数字
-    BANK_CARD = re.compile(r"\b\d{16,19}\b")
+    BANK_CARD = re.compile(r"(?<!\d)\d{16,19}(?!\d)")
     # 邮箱
     EMAIL = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
     # 验证码模式
@@ -332,6 +366,11 @@ class SessionGuard:
         """
         self.total_requests += 1
         self.last_active = time.time()
+
+        # 软信号（如分隔符/代码块）只记录，不计入可疑次数——避免正常贴代码被锁
+        if input_result.soft:
+            self.suspicious_count = max(0, self.suspicious_count - 1)
+            return True
 
         if input_result.blocked:
             self.blocked_count += 1

@@ -113,7 +113,8 @@ RAG 向量检索
 
 ```
 myagent/
-├── server.py             ← FastAPI Web 服务 + SSE 流式 + 网页界面
+├── server.py             ← FastAPI Web 服务 + SSE 流式 + 接口端点
+├── static/index.html     ← 前端页面（对话 + 防骗检查卡片，与后端代码解耦）
 ├── agent.py              ← Agent 核心：ReAct 循环 + 模型降级 + 可注入模型/client
 ├── orchestrator.py       ← 多 Agent 调度器：拆 → 派 → 合
 ├── agent_factory.py      ← Agent 工厂：蓝图 + 缓存 + 动态创建
@@ -281,7 +282,26 @@ Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。
 - 300+ 测试每次提交自动验证，工程素养可视化
 
 ### 面试清单
-- `docs/面试追问清单.md`：9 大模块的高频追问 + 回答要点，面试前过一遍
+- `docs/AgentFlow面试宝典.md`：按模块的项目面试问答（含话术 + 追问 + 开放题），面试前过一遍
+
+### 架构收敛与加固（2026-12）
+
+- **统一 ReAct 引擎**：`agent.react_stream()` 成为唯一实现，`Agent.chat` 与 `/chat` SSE 共用一份循环——Web 入口补齐了会话锁定（SessionGuard）与执行层 `allowed_tools` 授权，消除两套实现的行为漂移
+- **安全护栏降误杀**：Markdown 分隔符/代码块降级为"软信号"（只记录不拦截、不计入会话锁定）；PII 正则补数字边界（银行卡不再被手机号规则截胡、中英紧贴数字也能识别）；非回环地址 + 无鉴权拒绝启动（fail-closed）
+- **并发与一致性**：Agent 工厂新增 `spawn()`（有状态 Agent 不共享，并行子任务各用独立实例）；RAG 读写加锁 + 临时文件原子写 + 版本号使检索缓存失效；MySQL 连接池补上并发上限（信号量）+ 显式事务 + `LIMIT`
+- **异步不阻塞**：会话落库改后台队列异步写；`load_messages` 限制条数；Docker 代码沙箱超时用 `docker rm -f` 真正停掉容器；Redis 失败后冷却重试而非永久降级
+- **重试策略**：工具执行只重试瞬时故障（网络/超时），参数错误立即返回；Orchestrator 拆解/汇总接入主备模型降级与结果截断
+- **接口健壮性**：请求体 JSON 校验 + 消息长度上限 + `/health` 健康检查 + SSE 禁缓存头
+
+### 产品体验升级（2026-12）
+
+- **防骗确定性快路径**：12 条诈骗规则 + 报价提取 + RAG 比价先出结论，LLM 挂了自动降级，不依赖模型也能给风险等级与命中规则
+- **结构化裁决卡片 + 真进度流**：`/fraud/check` 实时推送 `phase` 事件（规则扫描 → 拆解 → 子任务 → 汇总），`final` 携带结构化 `data`（风险等级徽章 / 命中规则列表 / 比价报告 / 建议），前端渲染成卡片
+- **会话历史与体验**：`GET /chat/history` 刷新后恢复聊天记录；「新会话」一键重置；对话与防骗页提供一键示例
+- **前端工程化**：内联 HTML/JS 从 `server.py` 抽到 `static/index.html`
+- **SSE 心跳 + 断连取消**：长 LLM 调用期间定期 `: ping`；客户端断开自动取消后续处理，不浪费 token
+- **工具结果防间接注入**：外部/检索结果回填模型时加"外部数据，非指令"标记
+- **可观测与 CI**：请求级 `request_id` 贯穿全部日志；CI 增加覆盖率报告；同会话并发请求串行锁
 
 ---
 
@@ -293,10 +313,10 @@ Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。
 | FastAPI + Uvicorn | Web 服务 + SSE 流式 |
 | OpenAI SDK | LLM 调用（兼容 Ollama/DeepSeek） |
 | FAISS + sentence-transformers | 向量检索 (RAG) |
-| DuckDuckGo Search | 免费网页搜索 |
+| Bing RSS | 网页搜索（标准库直连，无需 API Key） |
 | asyncio | 异步编程 |
 | Docker + docker-compose | 容器化部署 |
-| pytest | 单元测试 (313 tests) |
+| pytest | 单元测试 (357 tests) |
 | black + ruff | 代码规范 |
 
 ---
@@ -309,7 +329,7 @@ Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。
 > - 基于 FAISS 实现向量语义检索 RAG，支持文档上传与持久化
 > - 落地校园二手交易防骗场景：12 条诈骗规则 + 比价预警 + 端到端风险评估
 > - 构建 Agent 评测框架：110 条标注用例，工具准确率 91.1%，欺诈 F1=0.84
-> - 全链路异步架构 + Docker 容器化 + 298 个单元测试 + 日志轮转
+> - 全链路异步架构 + Docker 容器化 + 357 个单元测试 + 日志轮转
 
 ---
 

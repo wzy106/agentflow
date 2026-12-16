@@ -26,6 +26,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 # ====== 复制源码 ======
 # 依赖装完后再复制源码——修改代码不影响 pip 安装那层
 COPY *.py .
+COPY static ./static
 
 # ====== RAG 数据目录 ======
 # 容器里创建数据目录，运行时可挂载宿主机目录覆盖

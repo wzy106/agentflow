@@ -42,5 +42,5 @@ jobs:
       - name: Format check with black
         run: black --check .
 
-      - name: Run unit tests (exclude slow LLM/DB integration)
-        run: python -m pytest tests/ -q -k "not slow"
+      - name: Run unit tests + coverage (exclude slow LLM/DB integration)
+        run: python -m pytest tests/ -q -k "not slow" --cov --cov-report=term-missing

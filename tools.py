@@ -9,8 +9,8 @@ Day 4-5：工具注册表（插件式工具系统）
 """
 
 import asyncio
-import atexit
-from concurrent.futures import ThreadPoolExecutor
+import threading
+import time
 
 from calculator import safe_calc
 from code_exec import execute_code
@@ -21,12 +21,6 @@ from rag import rag
 from web_search import web_search
 
 logger = get_logger(__name__)
-
-# 线程池：用于在"已有运行中事件循环"的场景下跑协程工具。
-# 见 _run_coroutine() 的说明。
-_executor = ThreadPoolExecutor(max_workers=4)
-# 进程退出时回收线程池——避免残留工作线程导致退出卡顿/资源泄漏
-atexit.register(_executor.shutdown, wait=False)
 # __name__ = "tools" → logger 名字 "agent.tools"——日志里一眼看出是工具层打的
 
 
@@ -98,15 +92,33 @@ def _run_coroutine(coro):
     """运行协程工具，兼容两种调用环境：
 
     - 没有运行中的事件循环（普通线程 / 主线程）→ asyncio.run() 直接跑
-    - 有运行中的事件循环（如 FastAPI 的 SSE 流）→ asyncio.run() 会抛
-      "cannot be called from a running event loop"。此时改用线程池，
-      在独立线程里执行——线程里没有事件循环，asyncio.run() 正常工作。
+    - 有运行中的事件循环（如 FastAPI 的 SSE 流）→ 不能在当前线程 asyncio.run()，
+      开一个独立线程 + 独立事件循环去跑。
+
+    为什么不再用共享 ThreadPoolExecutor？
+      如果 execute() 自己被放进那个线程池里执行，又在内部 submit 同一个池，
+      池子满时所有工作线程都在等自己的子任务 → 死锁。
+      每次现场起线程（用完即走）从根上避免了这种嵌套死锁。
     """
     try:
         asyncio.get_running_loop()
     except RuntimeError:
         return asyncio.run(coro)
-    return _executor.submit(asyncio.run, coro).result()
+
+    result = {}
+
+    def _runner():
+        try:
+            result["value"] = asyncio.run(coro)
+        except BaseException as e:  # noqa: BLE001
+            result["error"] = e
+
+    t = threading.Thread(target=_runner, daemon=True, name="tool-coroutine")
+    t.start()
+    t.join()
+    if "error" in result:
+        raise result["error"]
+    return result["value"]
 
 
 def execute(name, allowed_tools=None, **kwargs):
@@ -137,9 +149,17 @@ def execute(name, allowed_tools=None, **kwargs):
             logger.debug("工具 %s 执行成功", name)
             return result
         except Exception as e:
+            # 只有"瞬时故障"才值得重试（网络抖动/超时/连接断开）。
+            # 参数写错、KeyError 这类确定性错误重试 100 次也是同样结果——
+            # 不仅浪费 3 倍时间，还会让有副作用的工具被重复执行。
+            retryable = isinstance(e, (TimeoutError, ConnectionError, OSError))
+            if not retryable:
+                logger.error("工具 %s 执行失败（不可重试的错误）：%s", name, e)
+                return f"工具 {name} 执行失败：{e}"
             if attempt < max_retries:
                 # WARNING：失败了但还有重试机会——系统在自救
                 logger.warning("工具 %s 第 %d 次失败：%s，重试中...", name, attempt, e)
+                time.sleep(0.2 * attempt)  # 短暂退避，避免连续打同一失败服务
             else:
                 # ERROR：3 次全失败，这个工具调用彻底没救了
                 logger.error("工具 %s 重试 %d 次后仍失败：%s", name, max_retries, e)

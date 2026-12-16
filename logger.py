@@ -16,6 +16,7 @@ logging 标准库四大组件一次解决：
     → 各自输出（StreamHandler → 终端；RotatingFileHandler → logs/agent.log）
 """
 
+import contextvars
 import logging
 import os
 from logging.handlers import RotatingFileHandler
@@ -23,6 +24,21 @@ from logging.handlers import RotatingFileHandler
 # logging          → 标准库，零安装
 # RotatingFileHandler → 会"轮转"的文件出口：文件写满自动换新的，防止占满硬盘
 from config import config
+
+# ========== 请求级追踪 ID（一次请求的所有日志共享同一个 rid） ==========
+# contextvars 是"协程安全的全局变量"——每个 asyncio 任务/线程看到自己那份：
+# server 的日志中间件给请求 set 一个随机 rid，下游所有 logger 自动带上，
+# 并发几十条 SSE 时也能把同一次请求的日志串成一条链。
+request_id_var: contextvars.ContextVar[str] = contextvars.ContextVar("request_id", default="-")
+
+
+class RequestIdFilter(logging.Filter):
+    """给每条日志记录挂上当前请求的 request_id（format 里用 %(request_id)s）"""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.request_id = request_id_var.get()
+        return True
+
 
 # ========== 项目专属的根 logger 名字 ==========
 # 为什么叫 "agent" 而不用 logging 的全局 root？
@@ -60,18 +76,22 @@ def setup_logging(force: bool = False) -> logging.Logger:
 
     # ====== 排版格式（两个出口共用一份） ======
     fmt = logging.Formatter(
-        "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        "%(asctime)s [%(levelname)s] [%(request_id)s] %(name)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
-    # %(asctime)s   → 时间：2026-07-15 10:30:00
-    # %(levelname)s → 级别：INFO / WARNING / ERROR
-    # %(name)s      → 谁打的：agent.tools / agent.rag（一眼定位到模块）
-    # %(message)s   → 日志内容本身
-    # 效果：2026-07-15 10:30:00 [WARNING] agent.tools: 工具 web_search 第 1 次失败...
+    # %(asctime)s    → 时间：2026-07-15 10:30:00
+    # %(levelname)s  → 级别：INFO / WARNING / ERROR
+    # %(request_id)s → 请求追踪 ID（无请求上下文时是 "-"）——并发日志按请求串联
+    # %(name)s       → 谁打的：agent.tools / agent.rag（一眼定位到模块）
+    # %(message)s    → 日志内容本身
+    # 效果：2026-07-15 10:30:00 [WARNING] [a1b2c3d4] agent.tools: 工具 web_search 第 1 次失败...
+
+    rid_filter = RequestIdFilter()
 
     # ====== 出口 1：终端（开发时肉眼看） ======
     console = logging.StreamHandler()
     console.setFormatter(fmt)
+    console.addFilter(rid_filter)
     root.addHandler(console)
 
     # ====== 出口 2：文件（留档，出问题回头查） ======
@@ -85,6 +105,7 @@ def setup_logging(force: bool = False) -> logging.Logger:
         # 不写的话中文日志在别的机器上打开就是乱码。
     )
     file_handler.setFormatter(fmt)
+    file_handler.addFilter(rid_filter)
     root.addHandler(file_handler)
     # 轮转过程：agent.log 写到 5MB
     #   → agent.log 改名 agent.log.1（旧的 .1 变 .2，.2 变 .3，.3 删除）

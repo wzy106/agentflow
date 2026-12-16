@@ -14,21 +14,30 @@ Day 56：Redis 缓存封装 —— 热数据加速 + 降级不崩
 """
 
 import json
+import time
 
 from config import config
 from logger import get_logger
 
 logger = get_logger(__name__)
 
-# None=未初始化；False=连接失败哨兵（不再重试）；其余=redis 客户端
+# None=未初始化；False=上次连接失败哨兵（冷却后再试）；其余=redis 客户端
 _client = None
+_failed_at = 0.0
+# 连接失败后的冷却时间：期间直接降级返回 None，不反复空转；到期后重新尝试连接。
+# 之前 False 哨兵是永久的——Redis 恢复后缓存也永远不会再启用，直到重启。
+_FAIL_RETRY_INTERVAL = 30.0
+
+_DEFAULT_TTL = object()  # 哨兵：区分"未传 ttl → 用默认 TTL"和"显式 ttl=None → 永不过期"
 
 
 def _get_client():
-    """懒加载 redis 客户端。连接失败一次 → 置 False 哨兵，避免反复空转。"""
-    global _client
-    if _client is not None:
-        return _client if _client else None
+    """懒加载 redis 客户端（失败后冷却重试，不会永久放弃）。"""
+    global _client, _failed_at
+    if _client is not None and _client is not False:
+        return _client
+    if _client is False and time.time() - _failed_at < _FAIL_RETRY_INTERVAL:
+        return None
     try:
         import redis
 
@@ -45,6 +54,7 @@ def _get_client():
     except Exception as e:
         logger.warning("Redis 不可用，缓存降级为直接查询：%s", e)
         _client = False
+        _failed_at = time.time()
         return None
 
 
@@ -63,15 +73,17 @@ def get(key: str):
         return None
 
 
-def set(key: str, value, ttl: int = None) -> None:
-    """写缓存。ttl 默认用 config.rag_cache_ttl；None 则显式不设过期。"""
+def set(key: str, value, ttl=_DEFAULT_TTL) -> None:
+    """写缓存。ttl 不传用 config.rag_cache_ttl；显式传 None 则永不过期。"""
     if not config.cache_enabled:
         return
     client = _get_client()
     if client is None:
         return
+    if ttl is _DEFAULT_TTL:
+        ttl = config.rag_cache_ttl
     try:
-        client.set(key, json.dumps(value, ensure_ascii=False), ex=ttl or config.rag_cache_ttl)
+        client.set(key, json.dumps(value, ensure_ascii=False), ex=ttl)
     except Exception as e:
         logger.warning("Redis set 失败：%s", e)
 
