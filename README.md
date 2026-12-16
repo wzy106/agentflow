@@ -131,7 +131,8 @@ myagent/
 ├── fraud_rules.py        ← 12 条诈骗规则 + check_fraud_risk
 ├── fraud_pipeline.py     ← 防骗流水线（规则快路径 + 多 Agent 协作 + 结构化事件流）
 ├── feedback.py           ← 防骗反馈闭环：用户纠错 JSONL 落盘待复核
-├── auth.py               ← 多用户令牌认证 + 滑动窗口限流工具
+├── auth.py               ← 多用户令牌认证 + Redis 滑动窗口限流（Lua 原子 + 内存降级）
+├── metrics.py            ← 轻量指标注册表 + Prometheus /metrics 文本输出
 ├── price_compare.py      ← 二手比价（RAG 市场价 + 偏离计算）
 ├── eval.py               ← 自动化评测脚本
 ├── eval_compare.py       ← 多 Provider 对比评测（ollama vs deepseek）
@@ -312,6 +313,7 @@ Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。
 - **反馈闭环**：防骗卡片"判断有误"按钮 → `POST /fraud/feedback` → `data/feedback.jsonl` 落盘，人工复核后补充规则与评测集
 - **评测归档与回归对比**：`eval.py` / `eval_compare.py` 每次结果落盘 JSON + 索引，自动对比上一次归档指标（准确率 / 命中率 / 耗时 / F1 差值）
 - **多用户令牌 + 限流**：`API_TOKENS=token:用户名,...` 多用户令牌（兼容旧 `API_AUTH_KEY`）；会话键按用户隔离（`user:session_id`，防越权读历史）；每用户滑动窗口限流（`RATE_LIMIT_PER_MINUTE`，默认 120/分钟，超限 429 + Retry-After）；`GET /me` 自检身份
+- **Redis 状态外置 + 可观测**：限流计数迁 Redis ZSET + Lua 原子滑动窗口（失败自动降级内存）；`SessionGuard` 锁定状态经 Redis 跨 worker 共享；`metrics.py` 手写 Prometheus 指标，`GET /metrics`（需鉴权）暴露 HTTP/LLM/工具/RAG 缓存/429/401/SSE 活跃数
 
 ---
 
@@ -326,7 +328,7 @@ Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。
 | Bing RSS | 网页搜索（标准库直连，无需 API Key） |
 | asyncio | 异步编程 |
 | Docker + docker-compose | 容器化部署 |
-| pytest | 单元测试 (383 tests) |
+| pytest | 单元测试 (398 tests) |
 | black + ruff | 代码规范 |
 
 ---
@@ -339,7 +341,7 @@ Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。
 > - 基于 FAISS 实现向量语义检索 RAG，支持文档上传与持久化
 > - 落地校园二手交易防骗场景：12 条诈骗规则 + 比价预警 + 端到端风险评估
 > - 构建 Agent 评测框架：110 条标注用例，工具准确率 91.1%，欺诈 F1=0.84
-> - 全链路异步架构 + Docker 容器化 + 383 个单元测试 + 日志轮转
+> - 全链路异步架构 + Docker 容器化 + 398 个单元测试 + 日志轮转
 
 ---
 

@@ -19,13 +19,14 @@ from fastapi import FastAPI, Request
 
 # FastAPI              → Python 的 Web 框架，创建网页服务
 # Request              → 请求对象，前端发来的所有数据
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 
 # HTMLResponse          → 返回网页
 # StreamingResponse      → 返回持续推送的数据流（SSE）
 # JSONResponse           → 返回 JSON 格式响应（如 401 认证失败）
+import metrics
 from agent import react_stream, shared_client
-from auth import SlidingWindowLimiter, auth_enabled, authenticate, current_user_var, load_tokens
+from auth import RedisRateLimiter, auth_enabled, authenticate, current_user_var, load_tokens
 from config import config
 from feedback import ALLOWED_FEEDBACK, save_feedback
 from fraud_pipeline import assess_listing_stream
@@ -34,6 +35,8 @@ from logger import get_logger, request_id_var
 from memory import ConversationMemory
 from orchestrator import Orchestrator
 from rag import rag
+from redis_cache import get as cache_get
+from redis_cache import set as cache_set
 
 logger = get_logger(__name__)
 # __name__ = "server"（或 "__main__"，直接运行时）→ 挂在 agent 树下
@@ -54,10 +57,12 @@ _MAX_SESSIONS = 100
 MAX_MESSAGE_CHARS = 8000  # 单条消息长度上限（防止超长输入撑爆 prompt / 内存）
 # 同一会话串行执行：两个 /chat 并发打同一个 session_id 会把同一份记忆写乱
 _session_locks: dict = {}
-# 请求级限流器：按用户（未认证时按客户端 IP）滑动窗口计数
-_rate_limiter = SlidingWindowLimiter(limit=config.rate_limit_per_minute)
+# 请求级限流器：优先 Redis（多 worker 共享配额），Redis 不可用自动降级进程内内存
+_rate_limiter = RedisRateLimiter(limit=config.rate_limit_per_minute)
 # 免认证/限流的路径：首页、API 文档、健康检查
 _AUTH_WHITELIST = ("/", "/docs", "/openapi.json", "/health")
+# 护栏状态外置到 Redis（多 worker 共享会话锁定/可疑计数）；TTL 24h
+_GUARD_STATE_TTL = 86400
 
 
 def _scoped_sid(session_id: str = "") -> str:
@@ -85,6 +90,22 @@ def get_session_guard(session_id: str = "") -> SessionGuard:
             guard = SessionGuard()
             _session_guards[sid] = guard
         return guard
+
+
+def _check_input_guard(user_input: str, session_id: str) -> str | None:
+    """输入护栏 + 会话锁定；Redis 可用时把护栏状态读写到共享存储（多 worker 共享锁定）。
+
+    流程：读 Redis 状态 → 覆盖本地 guard → 扫描/计数 → 写回 Redis。
+    Redis 不可用时 redis_cache 自动返回 None / 静默跳过，仍走本进程内状态。
+    """
+    guard = get_session_guard(session_id)
+    state_key = f"guard:{_scoped_sid(session_id)}"
+    state = cache_get(state_key)
+    if isinstance(state, dict):
+        guard.load_state(state)
+    blocked_msg = InputGuard.check_with_session(user_input, guard)
+    cache_set(state_key, guard.export_state(), ttl=_GUARD_STATE_TTL)
+    return blocked_msg
 
 
 # ====== 异步落库：消息先入队，后台单线程顺序写 MySQL ======
@@ -173,6 +194,7 @@ async def _stream_llm(messages, tools=None):
         models.append(config.backup_model)
     for model_name in models:
         emitted = False
+        started = time.perf_counter()
         try:
             stream_obj = client.chat.completions.create(
                 model=model_name,
@@ -216,8 +238,18 @@ async def _stream_llm(messages, tools=None):
                             if tc.function.arguments:
                                 slot["function"]["arguments"] += tc.function.arguments
             yield ("final", {"content": "".join(content_parts), "tool_calls": tool_calls or None})
+            elapsed = time.perf_counter() - started
+            metrics.inc("agentflow_llm_requests_total", {"model": model_name, "outcome": "success"})
+            metrics.observe(
+                "agentflow_llm_request_duration_seconds", elapsed, {"model": model_name}
+            )
             return
         except Exception as e:
+            elapsed = time.perf_counter() - started
+            metrics.inc("agentflow_llm_requests_total", {"model": model_name, "outcome": "failure"})
+            metrics.observe(
+                "agentflow_llm_request_duration_seconds", elapsed, {"model": model_name}
+            )
             if emitted:
                 # 已经给前端推过内容，无法回退重来
                 logger.error("模型 %s 流式中途失败：%s", model_name, e)
@@ -258,6 +290,7 @@ async def _sse_with_heartbeat(source, interval: float = 15.0):
             q.put_nowait(_done)
 
     task = asyncio.create_task(pump())
+    metrics.gauge_inc("agentflow_sse_active")
     try:
         while True:
             try:
@@ -273,6 +306,7 @@ async def _sse_with_heartbeat(source, interval: float = 15.0):
             task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
+        metrics.gauge_dec("agentflow_sse_active")
 
 
 def _sse_response(gen, heartbeat: bool = True) -> StreamingResponse:
@@ -334,6 +368,7 @@ async def auth_middleware(request: Request, call_next):
         if user is None:
             # 带错密钥来敲门——短时间大量 401 就是有人在暴力试探，日志留档
             client_host = request.client.host if request.client else "unknown"
+            metrics.inc("agentflow_auth_failures_total")
             logger.warning("认证失败：%s 访问 %s（401）", client_host, path)
             return JSONResponse({"ok": False, "error": "无效的 API Key"}, status_code=401)
 
@@ -342,6 +377,7 @@ async def auth_middleware(request: Request, call_next):
     rate_key = user if user != "anonymous" else f"anon:{client_host}"
     _rate_limiter.limit = config.rate_limit_per_minute  # 运行时读取配置（测试/调整即时生效）
     if not _rate_limiter.allow(rate_key):
+        metrics.inc("agentflow_rate_limited_total")
         logger.warning("限流触发：%s 访问 %s（429）", user, path)
         return JSONResponse(
             {"ok": False, "error": "请求过于频繁，请稍后再试"},
@@ -378,11 +414,33 @@ async def log_middleware(request: Request, call_next):
         response = await call_next(request)
     except Exception:
         elapsed = (time.perf_counter() - start) * 1000
+        metrics.inc(
+            "agentflow_http_requests_total",
+            {"method": request.method, "path": request.url.path, "status": "500"},
+        )
+        metrics.observe(
+            "agentflow_http_request_duration_seconds",
+            elapsed / 1000,
+            {"method": request.method, "path": request.url.path},
+        )
         logger.exception("%s %s → 未捕获异常（%.1fms）", request.method, request.url.path, elapsed)
         raise
     finally:
         request_id_var.reset(token)
     elapsed = (time.perf_counter() - start) * 1000
+    metrics.inc(
+        "agentflow_http_requests_total",
+        {
+            "method": request.method,
+            "path": request.url.path,
+            "status": str(response.status_code),
+        },
+    )
+    metrics.observe(
+        "agentflow_http_request_duration_seconds",
+        elapsed / 1000,
+        {"method": request.method, "path": request.url.path},
+    )
     logger.info(
         "%s %s → %d（%.1fms）", request.method, request.url.path, response.status_code, elapsed
     )
@@ -426,9 +484,9 @@ async def chat_endpoint(request: Request):
     if invalid:
         return invalid
 
-    # ---- 输入护栏 + 会话锁定（与 Agent.chat 共用同一套判定） ----
+    # ---- 输入护栏 + 会话锁定（与 Agent.chat 共用同一套判定；状态可外置 Redis） ----
     if config.guard_enabled:
-        blocked_msg = InputGuard.check_with_session(user_input, get_session_guard(session_id))
+        blocked_msg = _check_input_guard(user_input, session_id)
         if blocked_msg:
             logger.warning("输入被护栏拦截：%s", blocked_msg)
             return _blocked_sse(blocked_msg)
@@ -468,6 +526,14 @@ async def chat_endpoint(request: Request):
 async def me():
     """当前登录用户（token 有效性校验 / 前端显示用户名）"""
     return {"ok": True, "user": current_user_var.get(), "auth_enabled": auth_enabled()}
+
+
+@app.get("/metrics")
+async def metrics_endpoint():
+    """Prometheus 文本格式指标（需鉴权，避免对外泄露内部流量/成本信息）"""
+    return PlainTextResponse(
+        metrics.render_prometheus(), media_type="text/plain; version=0.0.4; charset=utf-8"
+    )
 
 
 @app.get("/chat/history")

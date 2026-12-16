@@ -31,7 +31,7 @@ def _make_client():
 class TestTokenParsing:
     def test_load_tokens_from_api_tokens(self, monkeypatch):
         from auth import load_tokens
-        from config import config
+        from server import config
 
         monkeypatch.setattr(config, "api_auth_key", "")
         monkeypatch.setattr(config, "api_tokens", "tokA:alice, tokB:bob")
@@ -39,7 +39,7 @@ class TestTokenParsing:
 
     def test_token_without_username_defaults_user(self, monkeypatch):
         from auth import load_tokens
-        from config import config
+        from server import config
 
         monkeypatch.setattr(config, "api_auth_key", "")
         monkeypatch.setattr(config, "api_tokens", "solo-token")
@@ -47,7 +47,7 @@ class TestTokenParsing:
 
     def test_legacy_api_auth_key_as_admin(self, monkeypatch):
         from auth import load_tokens
-        from config import config
+        from server import config
 
         monkeypatch.setattr(config, "api_auth_key", "legacy-key")
         monkeypatch.setattr(config, "api_tokens", "")
@@ -55,7 +55,7 @@ class TestTokenParsing:
 
     def test_authenticate_returns_user(self, monkeypatch):
         from auth import authenticate
-        from config import config
+        from server import config
 
         monkeypatch.setattr(config, "api_auth_key", "")
         monkeypatch.setattr(config, "api_tokens", "tokA:alice,tokB:bob")
@@ -68,7 +68,7 @@ class TestTokenParsing:
 
 class TestMultiUserAuthHTTP:
     def _enable_tokens(self, monkeypatch):
-        from config import config
+        from server import config
 
         monkeypatch.setattr(config, "api_auth_key", "")
         monkeypatch.setattr(config, "api_tokens", "tok-alice:alice,tok-bob:bob")
@@ -90,7 +90,7 @@ class TestMultiUserAuthHTTP:
         assert client.get("/me").status_code == 401
 
     def test_legacy_key_still_works(self, monkeypatch):
-        from config import config
+        from server import config
 
         monkeypatch.setattr(config, "api_auth_key", "legacy-key")
         monkeypatch.setattr(config, "api_tokens", "")
@@ -141,8 +141,7 @@ class TestRateLimit:
         assert all(limiter.allow("k", now=float(i)) for i in range(10))
 
     def test_third_request_returns_429(self, monkeypatch):
-        from config import config
-        from server import _rate_limiter
+        from server import _rate_limiter, config
 
         monkeypatch.setattr(config, "rate_limit_per_minute", 2)
         monkeypatch.setattr(config, "api_auth_key", "test-key")
@@ -158,7 +157,7 @@ class TestRateLimit:
         assert r.headers.get("Retry-After") == "60"
 
     def test_users_have_independent_quotas(self, monkeypatch):
-        from config import config
+        from server import config
 
         monkeypatch.setattr(config, "rate_limit_per_minute", 1)
         monkeypatch.setattr(config, "api_auth_key", "")
@@ -169,7 +168,7 @@ class TestRateLimit:
         assert client.get("/me", headers={"Authorization": "Bearer tok-bob"}).status_code == 200
 
     def test_whitelist_paths_not_rate_limited(self, monkeypatch):
-        from config import config
+        from server import config
 
         monkeypatch.setattr(config, "rate_limit_per_minute", 1)
         client = _make_client()

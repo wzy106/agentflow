@@ -13,8 +13,7 @@ def client():
     """带认证头的 TestClient（与 test_server.py 的 fixture 同款）"""
     from fastapi.testclient import TestClient
 
-    from config import config
-    from server import app
+    from server import app, config
 
     headers = {}
     if config.api_auth_key:
@@ -190,8 +189,7 @@ class TestChatHistory:
 
     def test_returns_user_and_assistant_messages(self, client):
         from auth import current_user_var
-        from config import config
-        from server import get_session_memory
+        from server import config, get_session_memory
 
         # 会话键带用户维度：写入时用与 HTTP 请求相同的用户身份（配置了 API_AUTH_KEY 即 admin）
         user = "admin" if config.api_auth_key else "anonymous"

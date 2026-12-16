@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from openai import OpenAI
 
+import metrics
 from config import config
 from guard import InputGuard, OutputGuard, SessionGuard, StreamingOutputGuard
 from logger import get_logger
@@ -195,6 +196,7 @@ class Agent:
         if config.backup_model and config.backup_model != self.model:
             models.append(config.backup_model)
         for model_name in models:
+            start = time.perf_counter()
             try:
                 kwargs = {
                     "model": model_name,
@@ -205,12 +207,25 @@ class Agent:
                 }
                 if tools:
                     kwargs["tools"] = tools
-                start = time.perf_counter()
                 response = self.client.chat.completions.create(**kwargs)
                 elapsed = (time.perf_counter() - start) * 1000
+                metrics.inc(
+                    "agentflow_llm_requests_total", {"model": model_name, "outcome": "success"}
+                )
+                metrics.observe(
+                    "agentflow_llm_request_duration_seconds", elapsed / 1000, {"model": model_name}
+                )
                 self.logger.info("[%s] LLM 调用成功：%s（%.0fms）", self.name, model_name, elapsed)
                 return response
             except Exception as e:
+                metrics.inc(
+                    "agentflow_llm_requests_total", {"model": model_name, "outcome": "failure"}
+                )
+                metrics.observe(
+                    "agentflow_llm_request_duration_seconds",
+                    time.perf_counter() - start,
+                    {"model": model_name},
+                )
                 self.logger.warning("[%s] 模型 %s 失败：%s，尝试降级...", self.name, model_name, e)
         self.logger.error("[%s] 所有模型（%s）均调用失败", self.name, " → ".join(models))
         return None

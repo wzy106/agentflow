@@ -12,6 +12,7 @@ import asyncio
 import threading
 import time
 
+import metrics
 from calculator import safe_calc
 from code_exec import execute_code
 from fraud_rules import check_fraud_risk
@@ -130,6 +131,7 @@ def execute(name, allowed_tools=None, **kwargs):
     """
     if allowed_tools and name not in allowed_tools:
         logger.warning("工具 %s 不在授权范围内，已拦截（允许：%s）", name, sorted(allowed_tools))
+        metrics.inc("agentflow_tool_calls_total", {"tool": name, "outcome": "blocked"})
         return f"错误：工具 {name} 未授权，当前 Agent 无权调用"
     func = _tools.get(name)
     if func is None:
@@ -141,11 +143,16 @@ def execute(name, allowed_tools=None, **kwargs):
     # DEBUG 级别：入参细节平时不用看，排障时开 LOG_LEVEL=DEBUG 才输出
     logger.debug("执行工具 %s，参数：%s", name, kwargs)
 
+    started = time.perf_counter()
     for attempt in range(1, max_retries + 1):
         try:
             result = func(**kwargs)
             if asyncio.iscoroutine(result):
                 result = _run_coroutine(result)
+            metrics.inc("agentflow_tool_calls_total", {"tool": name, "outcome": "success"})
+            metrics.observe(
+                "agentflow_tool_duration_seconds", time.perf_counter() - started, {"tool": name}
+            )
             logger.debug("工具 %s 执行成功", name)
             return result
         except Exception as e:
@@ -154,6 +161,10 @@ def execute(name, allowed_tools=None, **kwargs):
             # 不仅浪费 3 倍时间，还会让有副作用的工具被重复执行。
             retryable = isinstance(e, (TimeoutError, ConnectionError, OSError))
             if not retryable:
+                metrics.inc("agentflow_tool_calls_total", {"tool": name, "outcome": "error"})
+                metrics.observe(
+                    "agentflow_tool_duration_seconds", time.perf_counter() - started, {"tool": name}
+                )
                 logger.error("工具 %s 执行失败（不可重试的错误）：%s", name, e)
                 return f"工具 {name} 执行失败：{e}"
             if attempt < max_retries:
@@ -162,6 +173,10 @@ def execute(name, allowed_tools=None, **kwargs):
                 time.sleep(0.2 * attempt)  # 短暂退避，避免连续打同一失败服务
             else:
                 # ERROR：3 次全失败，这个工具调用彻底没救了
+                metrics.inc("agentflow_tool_calls_total", {"tool": name, "outcome": "error"})
+                metrics.observe(
+                    "agentflow_tool_duration_seconds", time.perf_counter() - started, {"tool": name}
+                )
                 logger.error("工具 %s 重试 %d 次后仍失败：%s", name, max_retries, e)
                 return f"工具 {name} 执行失败（重试 {max_retries} 次）：{e}"
 

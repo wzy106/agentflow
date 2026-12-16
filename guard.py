@@ -520,6 +520,28 @@ class SessionGuard:
             "total_requests": self.total_requests,
         }
 
+    def export_state(self) -> dict:
+        """导出可 JSON 序列化的状态（用于外置到 Redis，多 worker 共享锁定/计数）"""
+        return {
+            "suspicious_count": self.suspicious_count,
+            "jailbreak_attempts": self.jailbreak_attempts,
+            "blocked_count": self.blocked_count,
+            "total_requests": self.total_requests,
+            "locked": self.locked,
+            "lock_reason": self.lock_reason,
+            "last_active": self.last_active,
+        }
+
+    def load_state(self, state: dict) -> None:
+        """从外置存储恢复状态（字段缺失时用默认值兜底）"""
+        self.suspicious_count = int(state.get("suspicious_count", 0))
+        self.jailbreak_attempts = int(state.get("jailbreak_attempts", 0))
+        self.blocked_count = int(state.get("blocked_count", 0))
+        self.total_requests = int(state.get("total_requests", 0))
+        self.locked = bool(state.get("locked", False))
+        self.lock_reason = str(state.get("lock_reason", ""))
+        self.last_active = float(state.get("last_active", time.time()))
+
 
 # ============================================================
 # 便捷函数：一站式输入 + 输出扫描

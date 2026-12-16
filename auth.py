@@ -14,9 +14,13 @@
 import contextvars
 import hmac
 import time
+import uuid
 from collections import deque
 
 from config import config
+from logger import get_logger
+
+logger = get_logger(__name__)
 
 # 当前请求的用户名（由 server 的 auth 中间件 set；下游/日志/会话隔离都读它）
 current_user_var: contextvars.ContextVar[str] = contextvars.ContextVar(
@@ -96,3 +100,71 @@ class SlidingWindowLimiter:
     def reset(self) -> None:
         """清空所有计数（测试 / 热更新配置时用）。"""
         self._events.clear()
+
+
+# Redis 滑动窗口的原子实现：清理过期成员 → 计数 → 未满则写入 → 续期。
+# Lua 脚本在 Redis 单线程里原子执行，多 worker 并发下不会出现"都读到不满、都放行"的竞态。
+_REDIS_WINDOW_LUA = """
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+local limit = tonumber(ARGV[3])
+local member = ARGV[4]
+redis.call('ZREMRANGEBYSCORE', key, 0, now - window)
+local count = redis.call('ZCARD', key)
+if count >= limit then
+    return 0
+end
+redis.call('ZADD', key, now, member)
+redis.call('PEXPIRE', key, math.floor(window * 1000) + 1000)
+return 1
+"""
+
+
+def _redis_client():
+    """获取 Redis 客户端（不可用返回 None）——独立函数方便测试 mock 注入。"""
+    from redis_cache import _get_client
+
+    return _get_client()
+
+
+class RedisRateLimiter:
+    """滑动窗口限流：优先 Redis（多 worker 共享配额），失败自动降级进程内内存。
+
+    Redis 侧用 ZSET 存窗口内请求时间戳（score=毫秒级时间），Lua 原子完成
+    "清理过期 → 计数 → 写入"；Redis 不可用 / 调用异常时退回 SlidingWindowLimiter，
+    限流依然生效，只是配额不跨进程共享。
+    """
+
+    _KEY_PREFIX = "ratelimit:"
+
+    def __init__(self, limit: int = 120, window: float = 60.0):
+        self.limit = limit
+        self.window = window
+        self._memory = SlidingWindowLimiter(limit, window)
+
+    def allow(self, key: str, now: float | None = None) -> bool:
+        if self.limit <= 0:
+            return True
+        client = _redis_client()
+        if client is not None:
+            try:
+                ts = time.time() if now is None else now
+                allowed = client.eval(
+                    _REDIS_WINDOW_LUA,
+                    1,
+                    self._KEY_PREFIX + key,
+                    ts,
+                    self.window,
+                    self.limit,
+                    f"{ts}:{uuid.uuid4().hex}",
+                )
+                return bool(int(allowed))
+            except Exception as e:
+                logger.warning("Redis 限流失败，降级为内存限流：%s", e)
+        self._memory.limit = self.limit
+        self._memory.window = self.window
+        return self._memory.allow(key, now=now)
+
+    def reset(self) -> None:
+        self._memory.reset()

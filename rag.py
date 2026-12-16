@@ -19,6 +19,8 @@ import uuid
 import faiss
 import numpy as np
 
+import metrics
+
 # 注意：sentence_transformers 不在顶部 import——它连带加载 torch，import 就要
 # 十几秒。延迟到 _load_embedding_model() 里再 import，让"import rag / 启动
 # server / pytest collection"不背这个包袱。（faiss/numpy 本身轻量，放顶部）
@@ -170,8 +172,10 @@ class VectorRAG:
             cache_key = self._cache_key(query, top_k, distance_threshold)
             cached = cache_get(cache_key)
             if cached is not None:
+                metrics.inc("agentflow_rag_queries_total", {"result": "cache_hit"})
                 logger.debug("RAG 缓存命中：%r", query)
                 return cached
+            metrics.inc("agentflow_rag_queries_total", {"result": "cache_miss"})
 
             if self.index.ntotal == 0:
                 return []
