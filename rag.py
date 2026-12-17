@@ -54,6 +54,76 @@ def _load_embedding_model(model_name: str):
             os.environ.pop("HF_HUB_OFFLINE", None)
 
 
+# ============================================================================
+# 答案可达性校验（answerability gate）
+# ============================================================================
+# 问题：向量检索是"总会返回最近邻"——查询 "iPhone 16" 时库里的 iPhone 14/15 块
+# 距离也很近（0.3~0.5），BM25 也会因共享 iphone/二手/价格 等词命中；结果就是
+# "库里没有的型号"被硬凑召回，下游 LLM 可能拿 iPhone 14 的价格去答 iPhone 16。
+#
+# 做法：从查询里抽取"强标识符"（英文/数字 token，如 16、5090、M3、128GB、Pro Max），
+# 要求候选块必须包含这些标识符：
+#   - 数字串按完整数字段比对（14 ≠ 1400）；同时先剔除价格/百分比/成色等噪声数字
+#     （"价格3800元" "92%" "9成新"），避免把用户报价当成型号去过滤；
+#   - 英文段（长度 ≥ 2）做子串匹配（128GB 的 G 能匹配 128G；Mini3 匹配 Mini 3）；
+#   - 纯英文 token 长度 ≥ 4（slim/mini/AgentFlow）也参与校验；短词（Pro/Max/RAG）
+#     不强制，避免中文问答里"问到概念但文档块没重复品牌词"被误杀。
+# 纯中文查询没有强标识符 → 不做校验（交给向量距离阈值/BM25 正常处理）。
+_ALNUM_TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
+_ALNUM_RUN_RE = re.compile(r"[A-Za-z]+|[0-9]+")
+_DIGIT_RUN_RE = re.compile(r"[0-9]+")
+# 查询里的"噪声数字"：价格、百分比、成色/计量描述——不是型号标识符
+_NOISE_NUMBER_PATTERNS = (
+    r"(?:价格|报价|售价|要价)\s*[:：]?\s*\d+(?:\.\d+)?",
+    r"[¥￥]\s*\d+(?:\.\d+)?",
+    r"\d+(?:\.\d+)?\s*(?:元|块|rmb|RMB|%|％|℃|度|公里|km|kg|克|斤|次|天|小时|分钟|岁|年|个月|成新|成|新)",
+)
+
+
+def _identifier_requirements(query: str) -> list[tuple[list[str], list[str]]]:
+    """从查询抽强标识符要求：[(必须出现的数字段, 必须出现的英文段), ...]。
+
+    带数字的 token（16 / 128GB / M3 / PS5）：数字段全部必填，英文段（长度≥2）必填；
+    够长的纯英文 token（长度≥4，如 slim / mini / AgentFlow）：整体必填；
+    其余（纯中文、短英文 Pro/Max/RAG）不强制，避免误杀。
+    """
+    cleaned = query or ""
+    for pattern in _NOISE_NUMBER_PATTERNS:
+        cleaned = re.sub(pattern, " ", cleaned)
+    requirements: list[tuple[list[str], list[str]]] = []
+    for token in _ALNUM_TOKEN_RE.findall(cleaned.lower()):
+        runs = _ALNUM_RUN_RE.findall(token)
+        digits = [run for run in runs if run.isdigit()]
+        letters = [run for run in runs if not run.isdigit()]
+        if digits:
+            requirements.append((digits, [run for run in letters if len(run) >= 2]))
+        elif any(len(run) >= 4 for run in letters):
+            requirements.append(([], [token]))
+    return requirements
+
+
+def _chunk_supports_requirements(
+    requirements: list[tuple[list[str], list[str]]], chunk: str
+) -> bool:
+    if not requirements:
+        return True
+    candidate = (chunk or "").lower()
+    candidate_digits = set(_DIGIT_RUN_RE.findall(candidate))
+    for digits, letters in requirements:
+        # 数字段必须全部命中（iPhone 16 ≠ iPhone 14；RTX 5090 ≠ RTX 4060）
+        if any(digit not in candidate_digits for digit in digits):
+            return False
+        # 英文段做子串匹配：128GB 的 G 匹配 128G；Mini3 匹配 Mini 3；slim 必须出现
+        if any(letter not in candidate for letter in letters):
+            return False
+    return True
+
+
+def chunk_supports_identifiers(query: str, chunk: str) -> bool:
+    """候选块是否包含查询里的强标识符？用于过滤难负例误召回。"""
+    return _chunk_supports_requirements(_identifier_requirements(query), chunk)
+
+
 class BaseRetriever:
     """检索策略接口（Strategy Pattern）：只负责打分排序，不碰持久化/缓存/锁。
 
@@ -280,7 +350,8 @@ class VectorRAG:
     def _cache_key(self, query: str, top_k: int, distance_threshold: float) -> str:
         version = cache_get(self._CACHE_VERSION_KEY) or "v0"
         mode = self.retriever.name
-        return f"rag:{version}:{mode}:{query}:{top_k}:{distance_threshold}"
+        gate = "g1" if getattr(config, "rag_answerability_check", True) else "g0"
+        return f"rag:{version}:{mode}:{gate}:{query}:{top_k}:{distance_threshold}"
 
     def _bump_cache_version(self) -> None:
         # ttl=None → 永不过期：版本号本身过期会导致旧 key 复活
@@ -308,12 +379,26 @@ class VectorRAG:
             if not self.chunks:
                 return []
 
-            # 具体检索算法委托给策略对象（vector / bm25 / hybrid）
-            hits = self.retriever.retrieve(self, query, top_k, distance_threshold)
+            # 多取一些候选（至少 10 个）：答案可达性过滤可能砍掉部分块，留足余量再截到 top_k
+            fetch_k = max(top_k * 3, 10)
+            raw_hits = self.retriever.retrieve(self, query, fetch_k, distance_threshold)
+            requirements = (
+                _identifier_requirements(query)
+                if getattr(config, "rag_answerability_check", True)
+                else []
+            )
+            hits = []
+            for idx, rel_label in raw_hits:
+                if not (0 <= idx < len(self.chunks)):
+                    continue
+                if not _chunk_supports_requirements(requirements, self.chunks[idx]):
+                    continue
+                hits.append((idx, rel_label))
+                if len(hits) >= top_k:
+                    break
             results = [
                 f"[来源：{self.sources[idx]}] ({rel_label})\n{self.chunks[idx]}"
                 for idx, rel_label in hits
-                if 0 <= idx < len(self.chunks)
             ]
 
             # 只缓存非空结果——空结果不缓存，避免知识库更新后旧"查无此物"在 TTL 内残留

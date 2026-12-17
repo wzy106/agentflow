@@ -295,3 +295,79 @@ class TestRetrieverStrategies:
             assert ":vector:" in vector_key and ":hybrid:" in hybrid_key
         finally:
             clean_rag.set_retriever("vector")
+
+
+class TestAnswerabilityGate:
+    """答案可达性校验：库里没有的型号不能被硬凑召回"""
+
+    IPHONE14 = (
+        "商品：iPhone 14 128GB 二手\n"
+        "市场均价：3500-4200元\n"
+        "成色影响：9成新接近上限，7成新接近下限\n"
+        "备注：2022年发布，二手市场流通量大，价格稳定"
+    )
+
+    def test_digit_identifier_mismatch_rejected(self):
+        from rag import chunk_supports_identifiers
+
+        assert chunk_supports_identifiers("iPhone 16 128GB 二手价格", self.IPHONE14) is False
+        assert chunk_supports_identifiers("RTX 5090 显卡二手价格", self.IPHONE14) is False
+
+    def test_matching_model_and_alias_accepted(self):
+        from rag import chunk_supports_identifiers
+
+        assert chunk_supports_identifiers("iPhone 14 128GB 二手市场价", self.IPHONE14) is True
+        # 口语别名：128G 匹配 128GB，14 匹配 iPhone 14
+        assert chunk_supports_identifiers("苹果14 128G 二手能卖多少", self.IPHONE14) is True
+        # 容量前缀：50L 匹配 50-100L 区间写法
+        assert chunk_supports_identifiers("50L小冰箱二手多少钱", "小冰箱（50-100L）二手") is True
+        # 连写：Mini3 匹配 Mini 3
+        assert (
+            chunk_supports_identifiers("大疆Mini3 Pro无人机", "DJI Mini 3 Pro 无人机 二手") is True
+        )
+
+    def test_english_model_word_required(self):
+        from rag import chunk_supports_identifiers
+
+        ps5 = "商品：PS5 光驱版 二手\n市场均价：2200-2800元"
+        assert chunk_supports_identifiers("PS5 Slim 二手均价", ps5) is False
+        assert chunk_supports_identifiers("PS5 光驱版二手价格", ps5) is True
+
+    def test_price_and_condition_numbers_are_noise(self):
+        from rag import chunk_supports_identifiers
+
+        listing = (
+            "iPhone 14 128GB 9成新，电池健康92%，箱说齐全，"
+            "无拆无修，走闲鱼平台交易，价格3800元。"
+        )
+        assert chunk_supports_identifiers(listing, self.IPHONE14) is True
+
+    def test_pure_chinese_query_not_gated(self):
+        from rag import chunk_supports_identifiers
+
+        assert chunk_supports_identifiers("今天天气怎么样", self.IPHONE14) is True
+
+    def test_hard_negative_returns_empty_for_all_strategies(self, clean_rag):
+        clean_rag.ingest(self.IPHONE14, "market")
+        clean_rag.ingest(
+            "商品：iPhone 15 128GB 二手\n市场均价：4300-5000元\n备注：2023年发布，二手市场逐渐起量",
+            "market",
+        )
+        try:
+            for mode in ("vector", "bm25", "hybrid"):
+                clean_rag.set_retriever(mode)
+                assert clean_rag.retrieve("iPhone 16 128GB 二手价格") == [], mode
+                assert clean_rag.retrieve("iPhone 14 128GB 二手价格"), mode
+        finally:
+            clean_rag.set_retriever("vector")
+
+    def test_gate_can_be_disabled_by_config(self, clean_rag, monkeypatch):
+        import rag as rag_mod
+
+        clean_rag.ingest(self.IPHONE14, "market")
+        clean_rag.set_retriever("vector")
+        # 改 rag 模块实际持有的 config 实例（test_config reload 后模块引用可能不同）
+        monkeypatch.setattr(rag_mod.config, "rag_answerability_check", False)
+        assert clean_rag.retrieve("iPhone 16 128GB 二手价格")
+        monkeypatch.setattr(rag_mod.config, "rag_answerability_check", True)
+        assert clean_rag.retrieve("iPhone 16 128GB 二手价格") == []

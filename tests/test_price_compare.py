@@ -221,3 +221,22 @@ class TestInputCoercionAndDirtyData:
         # 0 元区间会导致除零、倒置区间会导致偏离方向错误 → 跳过取下一条
         results = ["市场均价：0-100元", "市场均价：5000-1000元", "市场均价：600-900元"]
         assert _extract_market_price(results) == (600.0, 900.0)
+
+
+class TestFullListingQuery:
+    """防骗快路径传整段二手描述当查询：价格/百分比/成色数字不能触发标识符误过滤"""
+
+    def test_full_listing_still_matches_market_chunk(self, clean_rag):
+        from price_compare import compare_price
+
+        clean_rag.ingest(
+            "商品：iPhone 14 128GB 二手\n市场均价：3500-4200元\n成色影响：9成新接近上限",
+            "市场价",
+        )
+        listing = (
+            "iPhone 14 128GB 9成新，电池健康92%，箱说齐全，无拆无修，"
+            "走闲鱼平台交易，价格3800元。"
+        )
+        result = compare_price(listing, 3800.0)
+        assert "未在知识库中找到" not in result
+        assert "正常范围" in result

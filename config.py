@@ -101,6 +101,12 @@ class Config:
     # 检索策略：vector=纯 FAISS 向量（默认，行为与旧版一致）/ bm25=纯关键词 /
     # hybrid=向量 + BM25 的 RRF 融合（推荐用于型号/价格等精确词较多的库）
     rag_retriever = os.getenv("RAG_RETRIEVER", "vector").strip().lower() or "vector"
+    # 答案可达性校验：过滤掉明显不支持查询型号/编号的候选块（防"库里没有的型号"被硬凑召回）
+    rag_answerability_check = os.getenv("RAG_ANSWERABILITY_CHECK", "true").lower() in (
+        "true",
+        "1",
+        "yes",
+    )
 
     # ========== Auth 配置（空字符串 = 不启用认证） ==========
     api_auth_key = os.getenv("API_AUTH_KEY", "")
