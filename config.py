@@ -98,6 +98,9 @@ class Config:
     # 相比 all-MiniLM-L6-v2（英文模型），中文检索质量明显更好。
     embedding_model = os.getenv("EMBEDDING_MODEL", "BAAI/bge-small-zh-v1.5")
     rag_data_dir = os.getenv("RAG_DATA_DIR", "./data/rag")
+    # 检索策略：vector=纯 FAISS 向量（默认，行为与旧版一致）/ bm25=纯关键词 /
+    # hybrid=向量 + BM25 的 RRF 融合（推荐用于型号/价格等精确词较多的库）
+    rag_retriever = os.getenv("RAG_RETRIEVER", "vector").strip().lower() or "vector"
 
     # ========== Auth 配置（空字符串 = 不启用认证） ==========
     api_auth_key = os.getenv("API_AUTH_KEY", "")

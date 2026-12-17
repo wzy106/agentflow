@@ -125,7 +125,10 @@ myagent/
 ├── calculator.py         ← 安全计算器：四层沙箱
 ├── web_search.py         ← Bing RSS 网页搜索（无 API Key）
 ├── code_exec.py          ← 代码执行：子进程 + Docker 容器沙箱（禁网/限资源）
-├── rag.py                ← FAISS 向量 RAG + JSON 持久化 + Redis 检索缓存
+├── rag.py                ← FAISS 向量 RAG + 检索策略接口（vector / bm25 / hybrid）
+├── bm25.py               ← 轻量 BM25 关键词检索（中文 bigram，零第三方依赖）
+├── eval_rag.py           ← 检索层评测：Hit@k / 关键词召回 / MRR / 耗时 + 归档对比
+├── rag_eval_dataset.py   ← 检索评测集（40 条：市场价 + README 知识 + 反例）
 ├── memory.py             ← 对话记忆 + 滑动窗口 + 持久化回调
 ├── db.py                 ← MySQL 连接池 + 建表 + 消息读写（Day 56）
 ├── redis_cache.py        ← Redis 缓存封装（TTL + 自动降级）
@@ -189,6 +192,8 @@ python server.py           # Web 服务 → http://localhost:9000
 ```bash
 python eval.py             # 全量 110 条评测
 python eval.py --quick     # 快速模式（每类 5 条）
+python eval_rag.py         # 检索层评测：vector / bm25 / hybrid 对比（不调 LLM，快）
+python eval_rag.py --retriever hybrid -v   # 单策略 + 失败详情
 ```
 
 ### ⚠️ 安全提示（部署前必读）
@@ -226,7 +231,7 @@ API_AUTH_KEY=换成你自己的强随机串
   - 告警：`monitoring/alerts.yml` —— LLM 失败率 >20% / 429 速率 >1/s / 5xx / LLM 连续零成功
   - Grafana：`http://localhost:3000`（admin/agentflow），数据源与 8 面板看板自动装配
 - CI：Python 3.10/3.11 矩阵 + `--cov-fail-under=50`；`tests/test_redis_integration.py`（@slow，需本地 Redis）
-- 测试：25 个测试文件、459 条用例（非慢速 436 passed / 5 skipped / 18 @slow）
+- 测试：27 个测试文件、481 条用例（非慢速 458 passed / 5 skipped / 18 @slow）
 
 ## 核心技术
 
@@ -235,6 +240,20 @@ LLM 不是一次性回答——多轮 Think → Act → Observe，直到信息�
 
 ### 工具注册表
 新增工具不改 `agent.py`。`register(name, desc, params, func)` 同步更新 `_tools`（执行用）和 `_schemas`（给 LLM 看），遵循开闭原则。
+
+### RAG 检索策略（可插拔）
+- `BaseRetriever` 策略接口：`vector`（FAISS 向量，默认）/ `bm25`（轻量关键词）/ `hybrid`（向量 + BM25 用 RRF 融合）
+- `.env` 的 `RAG_RETRIEVER` 切换；`rag.retrieve()` 对外接口不变，缓存 key 带策略名避免串结果
+- BM25 中文按 bigram 切词 + 英文/数字整词，零第三方依赖，对型号/价格等精确词更稳
+- 检索层独立评测（40 条用例，不调 LLM），本机实测：
+
+| 策略 | Hit@3 | 关键词召回 | MRR | 无结果准确率 | 平均耗时 |
+|------|:--:|:--:|:--:|:--:|:--:|
+| vector | 89.5% | 90.8% | 0.833 | 100% | 25.35ms |
+| bm25 | 89.5% | 89.5% | 0.807 | 100% | 0.13ms |
+| **hybrid** | **92.1%** | **92.1%** | **0.855** | 100% | 29.29ms |
+
+> 市场价类 22 条三种策略均 100% 命中；混合检索主要在 README 知识类问题 +1 条命中并提升排序（MRR 0.833→0.855）。
 
 ### 多 Agent 调度
 Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。每个 Agent 有独立工具集、温度和记忆，互不干扰。
@@ -356,6 +375,13 @@ Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。
 - **输入校验加固**：Orchestrator 过滤缺 `task`/空白子任务并限制最多 8 个；比价工具容错字符串/NaN/Inf 价格并跳过 0 元/倒置的脏市场区间；Redis 客户端懒加载加锁避免并发重复建连
 - **前端体验**：本地无鉴权模式下不再弹登录框（先探测 `/me` 的 `auth_enabled`），刷新后可直接恢复历史；登录框文案统一为「访问令牌」，旁注「由管理员发放」
 
+### RAG 检索增强（2026-12 第十一轮）
+
+- **检索评测自动化**：`eval_rag.py` + `rag_eval_dataset.py`（40 条：22 条市场价 + 16 条 README 知识 + 2 条反例），测 Hit@k / 关键词召回 / MRR / 无结果准确率 / 平均耗时；结果归档 `data/rag_eval/` 并自动对比上次差值；评测期间关闭 Redis 缓存并预热，避免耗时失真
+- **轻量策略接口**：`BaseRetriever` + `VectorRetriever`（默认，行为与旧版完全一致）/ `BM25Retriever` / `HybridRetriever`；`RAG_RETRIEVER=vector|bm25|hybrid` 配置切换，未知值告警回退 vector
+- **BM25 + 向量 RRF 混合**：`bm25.py` 纯 Python 实现（中文 bigram + 英文/数字整词，Okapi BM25）；两路各取至少 10 个候选后用 RRF（k=60）融合；语料版本变化自动重建 BM25 索引
+- **实测**：hybrid 相比默认 vector，Hit@3 89.5%→92.1%、关键词召回 90.8%→92.1%、MRR 0.833→0.855，反例零误召回，耗时基本不变
+
 ---
 
 ## 技术栈
@@ -369,7 +395,7 @@ Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。
 | Bing RSS | 网页搜索（标准库直连，无需 API Key） |
 | asyncio | 异步编程 |
 | Docker + docker-compose | 容器化部署 |
-| pytest | 单元测试 (459 tests) |
+| pytest | 单元测试 (481 tests) |
 | black + ruff | 代码规范 |
 
 ---
@@ -382,7 +408,7 @@ Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。
 > - 基于 FAISS 实现向量语义检索 RAG，支持文档上传与持久化
 > - 落地校园二手交易防骗场景：12 条诈骗规则 + 比价预警 + 端到端风险评估
 > - 构建 Agent 评测框架：110 条标注用例，工具准确率 91.1%，欺诈 F1=0.84
-> - 全链路异步架构 + Docker 容器化 + 459 个单元测试 + 日志轮转
+> - 全链路异步架构 + Docker 容器化 + 481 个单元测试 + 日志轮转
 
 ---
 

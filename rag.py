@@ -15,11 +15,13 @@ import pickle  # 仅用于兼容迁移旧版 meta.pkl，新数据一律写 JSON
 import re
 import threading
 import uuid
+from collections import defaultdict
 
 import faiss
 import numpy as np
 
 import metrics
+from bm25 import BM25Index
 
 # 注意：sentence_transformers 不在顶部 import——它连带加载 torch，import 就要
 # 十几秒。延迟到 _load_embedding_model() 里再 import，让"import rag / 启动
@@ -52,10 +54,123 @@ def _load_embedding_model(model_name: str):
             os.environ.pop("HF_HUB_OFFLINE", None)
 
 
+class BaseRetriever:
+    """检索策略接口（Strategy Pattern）：只负责打分排序，不碰持久化/缓存/锁。
+
+    retrieve() 返回 [(chunk_idx, 相关度标签), ...]，由 VectorRAG 统一格式化输出。
+    默认实现 VectorRetriever 保持旧行为；HybridRetriever 可插拔替换——
+    加/换检索算法不改 ingest、缓存、接口层。
+    """
+
+    name = "base"
+
+    def retrieve(
+        self, owner: "VectorRAG", query: str, top_k: int, distance_threshold: float
+    ) -> list[tuple[int, str]]:
+        raise NotImplementedError
+
+
+class VectorRetriever(BaseRetriever):
+    """FAISS 向量语义检索（默认策略）——L2 距离越小越相关，超过阈值丢弃。"""
+
+    name = "vector"
+
+    def retrieve(self, owner, query, top_k, distance_threshold):
+        if owner.index is None or owner.index.ntotal == 0:
+            return []
+        query_vec = owner.model.encode([query]).astype(np.float32)
+        k = min(top_k, owner.index.ntotal)
+        distances, indices = owner.index.search(query_vec, k)
+        results: list[tuple[int, str]] = []
+        for i, idx in enumerate(indices[0]):
+            if 0 <= idx < len(owner.chunks):
+                dist = round(float(distances[0][i]), 4)
+                if dist > distance_threshold:
+                    continue  # 距离太远——不相关内容，跳过
+                results.append((int(idx), f"相关度：{dist}"))
+        return results
+
+
+class BM25Retriever(BaseRetriever):
+    """纯关键词检索（BM25）——对型号/价格/专有名词等精确匹配更稳。"""
+
+    name = "bm25"
+
+    def __init__(self):
+        self._index: BM25Index | None = None
+        self._built_version: int | None = None
+
+    def _ensure_index(self, owner) -> BM25Index:
+        # 语料版本变化（ingest/clear）才重建索引；调用方已持 owner._lock
+        if self._index is None or self._built_version != owner._corpus_version:
+            self._index = BM25Index(owner.chunks)
+            self._built_version = owner._corpus_version
+        return self._index
+
+    def retrieve(self, owner, query, top_k, distance_threshold):
+        index = self._ensure_index(owner)
+        hits = index.search(query, top_k)
+        return [(int(idx), f"BM25相关度：{score:.3f}") for idx, score in hits]
+
+
+class HybridRetriever(BaseRetriever):
+    """混合检索：向量 top 候选 + BM25 top 候选，用 RRF 融合排序。
+
+    RRF（Reciprocal Rank Fusion）只依赖名次、不依赖两路分数量纲：
+      score(d) = Σ 1 / (k + rank_i(d))，k=60（业界常用平滑常数）
+    两路都命中的块会获得叠加分数排到最前；某一路分数异常也不会压垮另一路。
+    """
+
+    name = "hybrid"
+    RRF_K = 60
+
+    def __init__(self):
+        self._vector = VectorRetriever()
+        self._bm25 = BM25Retriever()
+
+    def retrieve(self, owner, query, top_k, distance_threshold):
+        # 每路多取一些候选（至少 10 个），融合后再截断到 top_k，避免过早丢失好结果
+        candidate_k = max(top_k * 3, 10)
+        vector_hits = self._vector.retrieve(owner, query, candidate_k, distance_threshold)
+        bm25_hits = self._bm25.retrieve(owner, query, candidate_k, distance_threshold)
+
+        fused: dict[int, float] = defaultdict(float)
+        for rank, (idx, _) in enumerate(vector_hits, 1):
+            fused[idx] += 1.0 / (self.RRF_K + rank)
+        for rank, (idx, _) in enumerate(bm25_hits, 1):
+            fused[idx] += 1.0 / (self.RRF_K + rank)
+
+        ranked = sorted(fused.items(), key=lambda kv: (-kv[1], kv[0]))[:top_k]
+        return [(idx, f"混合相关度：{score:.4f}") for idx, score in ranked]
+
+
+_RETRIEVER_REGISTRY: dict[str, type[BaseRetriever]] = {
+    "vector": VectorRetriever,
+    "faiss": VectorRetriever,
+    "bm25": BM25Retriever,
+    "hybrid": HybridRetriever,
+}
+
+
+def make_retriever(name: str) -> BaseRetriever:
+    """按名字构造检索策略；未知名字告警并回退默认 FAISS 向量检索。"""
+    key = (name or "vector").strip().lower()
+    retriever_cls = _RETRIEVER_REGISTRY.get(key)
+    if retriever_cls is None:
+        logger.warning("未知 RAG 检索策略 %r，回退默认 vector", name)
+        retriever_cls = VectorRetriever
+    return retriever_cls()
+
+
 class VectorRAG:
     """向量语义检索——把文字变成数字，找最近的"""
 
-    def __init__(self, model_name: str = "BAAI/bge-small-zh-v1.5", data_dir: str = "./data/rag"):
+    def __init__(
+        self,
+        model_name: str = "BAAI/bge-small-zh-v1.5",
+        data_dir: str = "./data/rag",
+        retriever: str | None = None,
+    ):
         # 惰性加载：这里只存配置，模型等首次 ingest/retrieve/clear 时再加载。
         # 否则 import rag 就触发下载/加载 512 维模型（几十秒），拖慢一切 import
         # （如 pytest 的 collection 阶段）。加载见 _ensure_loaded()。
@@ -67,6 +182,11 @@ class VectorRAG:
         # 文档元数据
         self.chunks = []  # 文档块原文
         self.sources = []  # 每块来源
+        # 语料版本号：每次 ingest/clear 自增，BM25Retriever 据此判断是否重建倒排索引
+        self._corpus_version = 0
+        self.retriever: BaseRetriever = make_retriever(
+            retriever if retriever is not None else getattr(config, "rag_retriever", "vector")
+        )
 
         # 持久化路径
         self.data_dir = data_dir
@@ -74,6 +194,12 @@ class VectorRAG:
         # 并发锁：server 用 asyncio.to_thread 并发调 ingest/retrieve/clear，
         # FAISS 索引和 chunks 列表不是线程安全的——加可重入锁串行化访问
         self._lock = threading.RLock()
+
+    def set_retriever(self, name: str) -> None:
+        """运行时切换检索策略（评测对比 / 配置热切换用）。"""
+        with self._lock:
+            self.retriever = make_retriever(name)
+            logger.info("RAG 检索策略切换为：%s", self.retriever.name)
 
     def _ensure_loaded(self) -> None:
         """首次需要时才加载 embedding 模型 + FAISS 索引 + 硬盘数据"""
@@ -132,6 +258,7 @@ class VectorRAG:
             for chunk in new_chunks:
                 self.chunks.append(chunk)
                 self.sources.append(source)
+            self._corpus_version += 1
 
             # 保存到硬盘（重启不丢）
             self._save()
@@ -152,16 +279,17 @@ class VectorRAG:
 
     def _cache_key(self, query: str, top_k: int, distance_threshold: float) -> str:
         version = cache_get(self._CACHE_VERSION_KEY) or "v0"
-        return f"rag:{version}:{query}:{top_k}:{distance_threshold}"
+        mode = self.retriever.name
+        return f"rag:{version}:{mode}:{query}:{top_k}:{distance_threshold}"
 
     def _bump_cache_version(self) -> None:
         # ttl=None → 永不过期：版本号本身过期会导致旧 key 复活
         cache_set(self._CACHE_VERSION_KEY, uuid.uuid4().hex[:12], ttl=None)
 
     def retrieve(self, query: str, top_k: int = 3, distance_threshold: float = 1.1) -> list[str]:
-        """问题 → 向量 → FAISS 找最近的几个 → 距离过滤 → 返回原文
+        """问题 → 检索策略（vector / bm25 / hybrid）→ 返回格式化的 top_k 原文块。
 
-        distance_threshold: L2 距离上限，超过此值的结果会被丢弃。
+        distance_threshold: 向量检索的 L2 距离上限，超过此值的结果会被丢弃（hybrid/bm25 仅用于向量那一路）。
         1.1 是按 bge-small-zh 调过的经验值——同主题中文距离约 0.6~1.0，
         不相关主题通常 > 1.2。
         """
@@ -177,29 +305,29 @@ class VectorRAG:
                 return cached
             metrics.inc("agentflow_rag_queries_total", {"result": "cache_miss"})
 
-            if self.index.ntotal == 0:
+            if not self.chunks:
                 return []
 
-            query_vec = self.model.encode([query]).astype(np.float32)
-
-            k = min(top_k, self.index.ntotal)
-            distances, indices = self.index.search(query_vec, k)
-
-            results = []
-            for i, idx in enumerate(indices[0]):
-                if idx >= 0 and idx < len(self.chunks):
-                    dist = round(float(distances[0][i]), 4)
-                    if dist > distance_threshold:
-                        continue  # 距离太远——不相关内容，跳过
-                    src = self.sources[idx]
-                    results.append(f"[来源：{src}] (相关度：{dist})\n{self.chunks[idx]}")
+            # 具体检索算法委托给策略对象（vector / bm25 / hybrid）
+            hits = self.retriever.retrieve(self, query, top_k, distance_threshold)
+            results = [
+                f"[来源：{self.sources[idx]}] ({rel_label})\n{self.chunks[idx]}"
+                for idx, rel_label in hits
+                if 0 <= idx < len(self.chunks)
+            ]
 
             # 只缓存非空结果——空结果不缓存，避免知识库更新后旧"查无此物"在 TTL 内残留
             if results:
                 cache_set(cache_key, results)
 
             # DEBUG：检索细节，平时不看，调阈值/查"为什么没搜到"时开 DEBUG 看
-            logger.debug("RAG 检索：query=%r，命中 %d/%d 条", query, len(results), k)
+            logger.debug(
+                "RAG 检索[%s]：query=%r，命中 %d 条（top_k=%d）",
+                self.retriever.name,
+                query,
+                len(results),
+                top_k,
+            )
             return results
 
     def _save(self) -> None:
@@ -274,6 +402,7 @@ class VectorRAG:
             self.chunks = []
             self.sources = []
             self.index = faiss.IndexFlatL2(self.dim)
+            self._corpus_version += 1
 
             idx_path = os.path.join(self.data_dir, "faiss.index")
             for meta_path in (

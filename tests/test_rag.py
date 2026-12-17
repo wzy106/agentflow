@@ -210,3 +210,88 @@ class TestVectorRAGPersistence:
         assert fresh.chunks == old.chunks
         assert os.path.exists(os.path.join(str(tmp_path), "meta.json"))
         assert not os.path.exists(os.path.join(str(tmp_path), "meta.pkl"))
+
+
+class TestRetrieverStrategies:
+    """检索策略接口：默认 vector / 可切换 bm25 / hybrid（向量 + BM25 RRF）"""
+
+    def test_default_retriever_is_vector(self, clean_rag):
+        assert clean_rag.retriever.name == "vector"
+
+    def test_unknown_retriever_falls_back_to_vector(self):
+        from rag import make_retriever
+
+        assert make_retriever("no-such-mode").name == "vector"
+        assert make_retriever("faiss").name == "vector"
+
+    def test_bm25_finds_exact_model(self, clean_rag):
+        try:
+            clean_rag.set_retriever("bm25")
+            clean_rag.ingest(
+                "商品：iPhone 14 128GB 二手\n市场均价：3500-4200元\n备注：成色影响价格",
+                "market",
+            )
+            clean_rag.ingest(
+                "商品：RTX 4060 显卡 二手\n市场均价：1600-2000元\n备注：注意检查矿卡",
+                "market",
+            )
+            results = clean_rag.retrieve("RTX 4060 二手价格", top_k=2)
+            assert results
+            assert "RTX 4060" in results[0]
+            assert "[来源：market]" in results[0]
+            assert "BM25相关度" in results[0]
+        finally:
+            clean_rag.set_retriever("vector")
+
+    def test_hybrid_fuses_vector_and_bm25(self, clean_rag):
+        try:
+            clean_rag.set_retriever("hybrid")
+            clean_rag.ingest(
+                "商品：iPhone 14 128GB 二手\n市场均价：3500-4200元\n备注：成色影响价格",
+                "market",
+            )
+            clean_rag.ingest(
+                "商品：RTX 4060 显卡 二手\n市场均价：1600-2000元\n备注：注意检查矿卡",
+                "market",
+            )
+            results = clean_rag.retrieve("RTX 4060 二手价格", top_k=2)
+            assert results
+            assert "RTX 4060" in results[0]
+            assert "混合相关度" in results[0]
+            assert len(results) <= 2
+        finally:
+            clean_rag.set_retriever("vector")
+
+    def test_hybrid_empty_index_returns_empty(self, clean_rag):
+        try:
+            clean_rag.set_retriever("hybrid")
+            assert clean_rag.retrieve("任意查询") == []
+        finally:
+            clean_rag.set_retriever("vector")
+
+    def test_hybrid_rebuilds_bm25_after_new_ingest(self, clean_rag):
+        try:
+            clean_rag.set_retriever("hybrid")
+            clean_rag.ingest(
+                "商品：iPhone 14 128GB 二手\n市场均价：3500-4200元\n备注：成色影响价格",
+                "market",
+            )
+            assert clean_rag.retrieve("今天天气怎么样") == []
+            clean_rag.ingest(
+                "商品：RTX 4060 显卡 二手\n市场均价：1600-2000元\n备注：注意检查矿卡",
+                "market",
+            )
+            results = clean_rag.retrieve("RTX 4060", top_k=2)
+            assert results and "RTX 4060" in results[0]
+        finally:
+            clean_rag.set_retriever("vector")
+
+    def test_cache_key_includes_retriever_mode(self, clean_rag):
+        try:
+            vector_key = clean_rag._cache_key("同一查询", 3, 1.1)
+            clean_rag.set_retriever("hybrid")
+            hybrid_key = clean_rag._cache_key("同一查询", 3, 1.1)
+            assert vector_key != hybrid_key
+            assert ":vector:" in vector_key and ":hybrid:" in hybrid_key
+        finally:
+            clean_rag.set_retriever("vector")
