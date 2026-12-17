@@ -14,6 +14,7 @@ Day 56：Redis 缓存封装 —— 热数据加速 + 降级不崩
 """
 
 import json
+import threading
 import time
 
 from config import config
@@ -27,6 +28,8 @@ _failed_at = 0.0
 # 连接失败后的冷却时间：期间直接降级返回 None，不反复空转；到期后重新尝试连接。
 # 之前 False 哨兵是永久的——Redis 恢复后缓存也永远不会再启用，直到重启。
 _FAIL_RETRY_INTERVAL = 30.0
+# 懒加载/失败重连加锁：并发请求同时进来只建一个连接池，避免重复连接与刷屏警告
+_client_lock = threading.Lock()
 
 _DEFAULT_TTL = object()  # 哨兵：区分"未传 ttl → 用默认 TTL"和"显式 ttl=None → 永不过期"
 
@@ -38,24 +41,30 @@ def _get_client():
         return _client
     if _client is False and time.time() - _failed_at < _FAIL_RETRY_INTERVAL:
         return None
-    try:
-        import redis
+    with _client_lock:
+        # 双重检查：等锁期间其他线程可能已经建好连接/标记失败
+        if _client is not None and _client is not False:
+            return _client
+        if _client is False and time.time() - _failed_at < _FAIL_RETRY_INTERVAL:
+            return None
+        try:
+            import redis
 
-        client = redis.Redis.from_url(
-            config.redis_url,
-            socket_connect_timeout=2,
-            socket_timeout=2,
-            decode_responses=True,
-        )
-        client.ping()  # 真正建立连接；失败会抛异常
-        _client = client
-        logger.info("Redis 缓存就绪：%s", config.redis_url)
-        return client
-    except Exception as e:
-        logger.warning("Redis 不可用，缓存降级为直接查询：%s", e)
-        _client = False
-        _failed_at = time.time()
-        return None
+            client = redis.Redis.from_url(
+                config.redis_url,
+                socket_connect_timeout=2,
+                socket_timeout=2,
+                decode_responses=True,
+            )
+            client.ping()  # 真正建立连接；失败会抛异常
+            _client = client
+            logger.info("Redis 缓存就绪：%s", config.redis_url)
+            return client
+        except Exception as e:
+            logger.warning("Redis 不可用，缓存降级为直接查询：%s", e)
+            _client = False
+            _failed_at = time.time()
+            return None
 
 
 def get(key: str):

@@ -5,6 +5,7 @@ Day 40：二手比价工具 —— RAG 市场均价 + 偏离预警
 偏离超过 30% 自动预警。
 """
 
+import math
 import re
 
 from logger import get_logger
@@ -28,6 +29,9 @@ def _extract_market_price(rag_results: list[str]) -> tuple[float, float] | None:
         m = _PRICE_PATTERN.search(result)
         if m:
             low, high = float(m.group(1)), float(m.group(2))
+            # 脏数据保护：0/负数会导致后面除零，区间倒置则偏离计算方向错误
+            if low <= 0 or high <= 0 or low > high:
+                continue
             logger.debug("提取到市场均价：%.0f ~ %.0f 元", low, high)
             return low, high
     return None
@@ -43,7 +47,13 @@ def compare_price(item: str, price: float) -> str:
     返回：
         比价报告，含市场参考价、偏离幅度、预警信息
     """
-    if price <= 0:
+    if not isinstance(item, str) or not item.strip():
+        return "错误：商品描述为空"
+    try:
+        price = float(price)
+    except (TypeError, ValueError):
+        return "错误：价格必须是数字"
+    if not math.isfinite(price) or price <= 0:
         return "错误：价格必须大于 0"
 
     # 第 1 步：RAG 检索同类商品

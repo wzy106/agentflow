@@ -338,3 +338,183 @@ class TestServerHardening:
         from server import get_session_guard
 
         assert get_session_guard("other-session").is_locked() is False
+
+
+class TestStartupSecurity:
+    """fail-closed 启动守卫：API_AUTH_KEY 与 API_TOKENS 任一存在即视为启用鉴权"""
+
+    def test_public_host_without_any_auth_refuses_start(self, monkeypatch):
+        import server as server_mod
+
+        monkeypatch.setattr(server_mod.config, "api_auth_key", "")
+        monkeypatch.setattr(server_mod.config, "api_tokens", "")
+        with pytest.raises(SystemExit):
+            server_mod._validate_startup_security("0.0.0.0")
+
+    def test_public_host_with_api_tokens_allowed(self, monkeypatch):
+        """回归：只配 API_TOKENS（多用户部署）时旧代码只查 api_auth_key 会拒绝启动"""
+        import server as server_mod
+
+        monkeypatch.setattr(server_mod.config, "api_auth_key", "")
+        monkeypatch.setattr(server_mod.config, "api_tokens", "tok-alice:alice")
+        server_mod._validate_startup_security("0.0.0.0")  # 不抛异常即通过
+
+    def test_loopback_without_auth_allowed(self, monkeypatch):
+        import server as server_mod
+
+        monkeypatch.setattr(server_mod.config, "api_auth_key", "")
+        monkeypatch.setattr(server_mod.config, "api_tokens", "")
+        server_mod._validate_startup_security("127.0.0.1")
+
+
+class TestSessionIdValidation:
+    """session_id 长度/控制字符校验——防 Redis key / MySQL 列 / 日志被撑爆"""
+
+    def test_too_long_session_id_rejected_on_chat(self, client):
+        resp = client.post(
+            "/chat",
+            json={"message": "你好", "session_id": "s" * 200},
+            headers=client.auth_headers,
+        )
+        assert resp.status_code == 400
+        assert "session_id" in resp.json()["error"]
+
+    def test_control_char_session_id_rejected_on_history(self, client):
+        resp = client.get(
+            "/chat/history",
+            params={"session_id": "bad\nid"},
+            headers=client.auth_headers,
+        )
+        assert resp.status_code == 400
+
+    def test_too_long_session_id_rejected_on_orchestrate_and_fraud(self, client):
+        sid = "x" * 200
+        for path in ("/orchestrate", "/fraud/check"):
+            resp = client.post(
+                path,
+                json={"message": "测试", "session_id": sid},
+                headers=client.auth_headers,
+            )
+            assert resp.status_code == 400, path
+
+
+class TestHistoryMysqlFallback:
+    """MySQL 模式下重启/换 worker：本地记忆空 + Redis 无快照 → 从库恢复历史"""
+
+    def test_history_falls_back_to_mysql(self, client, monkeypatch):
+        import db
+        import server as server_mod
+
+        captured = {}
+
+        def fake_load_messages(session_id, limit=200):
+            captured["sid"] = session_id
+            return [
+                {"role": "user", "content": "重启前的提问"},
+                {"role": "assistant", "content": "重启前的回答"},
+            ]
+
+        monkeypatch.setattr(db, "load_messages", fake_load_messages)
+        monkeypatch.setattr(server_mod, "load_session", lambda scoped: None)
+        monkeypatch.setattr(server_mod.config, "memory_storage", "mysql")
+
+        resp = client.get(
+            "/chat/history?session_id=mysql-restore-test",
+            headers=client.auth_headers,
+        )
+        assert resp.status_code == 200
+        msgs = resp.json()["messages"]
+        assert [m["content"] for m in msgs] == ["重启前的提问", "重启前的回答"]
+        assert captured["sid"].endswith(":mysql-restore-test")
+
+    def test_history_skips_mysql_when_memory_storage_memory(self, client, monkeypatch):
+        import db
+        import server as server_mod
+
+        called = []
+        monkeypatch.setattr(db, "load_messages", lambda *a, **k: called.append(1) or [])
+        monkeypatch.setattr(server_mod, "load_session", lambda scoped: None)
+        monkeypatch.setattr(server_mod.config, "memory_storage", "memory")
+
+        resp = client.get(
+            "/chat/history?session_id=memory-only-test",
+            headers=client.auth_headers,
+        )
+        assert resp.status_code == 200
+        assert resp.json()["messages"] == []
+        assert called == []
+
+
+class TestStreamNonBlocking:
+    """同步 OpenAI 流式迭代放进线程——等待 chunk 期间事件循环仍能调度其他协程"""
+
+    @pytest.mark.asyncio
+    async def test_stream_llm_does_not_block_event_loop(self, monkeypatch):
+        import asyncio
+        import time
+        from types import SimpleNamespace
+
+        import server as server_mod
+
+        class SlowStream:
+            def __init__(self):
+                self.i = 0
+                self.closed = False
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                time.sleep(0.12)
+                if self.i >= 2:
+                    raise StopIteration
+                self.i += 1
+                return SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            delta=SimpleNamespace(content=f"第{self.i}片", tool_calls=None)
+                        )
+                    ]
+                )
+
+            def close(self):
+                self.closed = True
+
+        stream = SlowStream()
+
+        class FakeCompletions:
+            def create(self, **kwargs):
+                return stream
+
+        class FakeClient:
+            chat = SimpleNamespace(completions=FakeCompletions())
+
+        monkeypatch.setattr(server_mod, "client", FakeClient())
+
+        ticks = 0
+        stop = False
+
+        async def ticker():
+            nonlocal ticks
+            while not stop:
+                await asyncio.sleep(0.01)
+                ticks += 1
+
+        async def collect():
+            nonlocal stop
+            events = []
+            async for kind, payload in server_mod._stream_llm([{"role": "user", "content": "hi"}]):
+                events.append((kind, payload))
+            stop = True
+            return events
+
+        runner = asyncio.create_task(ticker())
+        events = await collect()
+        await runner
+
+        assert [p for k, p in events if k == "delta"] == ["第1片", "第2片"]
+        assert events[-1][0] == "final"
+        assert events[-1][1]["content"] == "第1片第2片"
+        assert stream.closed is True
+        # 总共阻塞约 0.36s；如果阻塞事件循环 ticks 会是 0，正常应调度几十次
+        assert ticks >= 5

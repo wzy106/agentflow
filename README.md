@@ -21,16 +21,19 @@
 
 ```
 浏览器 (localhost:9000)
-  ↕ SSE 流式
+  ↕ SSE 流式（心跳 + 断连取消）
 FastAPI server.py
-  ├── /chat → Agent 类（单 Agent ReAct 循环）
-  └── /orchestrate → Orchestrator（多 Agent 调度）
-                         ├── decompose: LLM 拆任务
-                         ├── dispatch: asyncio.gather 并行分派
-                         │    ├── search  (web_search + search_docs)
-                         │    ├── analyze (calculate + compare_price)
-                         │    └── audit   (check_fraud_risk)
-                         └── summarize: LLM 汇总
+  ├── 中间件：多用户令牌认证 + Redis 滑动窗口限流 + 请求日志(request_id)
+  ├── /chat → react_stream 统一 ReAct 引擎（Agent / Web 共用）
+  ├── /fraud/check → 确定性规则快路径 + Orchestrator 多 Agent 深度分析
+  ├── /orchestrate → Orchestrator（多 Agent 调度）
+  │                      ├── decompose: LLM 拆任务
+  │                      ├── dispatch: asyncio.gather 并行分派
+  │                      │    ├── search  (web_search + search_docs)
+  │                      │    ├── analyze (calculate + execute_code + compare_price)
+  │                      │    └── audit   (check_fraud_risk)
+  │                      └── summarize: LLM 汇总
+  └── /metrics（Prometheus，需鉴权） /me /health /chat/history /rag/*
 
 Agent 核心
   ├── ReAct 循环: Think → Act → Observe → Answer
@@ -127,7 +130,9 @@ myagent/
 ├── db.py                 ← MySQL 连接池 + 建表 + 消息读写（Day 56）
 ├── redis_cache.py        ← Redis 缓存封装（TTL + 自动降级）
 ├── config.py             ← 统一配置管理
-├── logger.py             ← 日志系统：命名树 + 轮转文件
+├── logger.py             ← 日志系统：命名树 + 轮转文件 + request_id 追踪
+├── guard.py              ← 三层安全护栏：输入注入检测 + 输出 PII 脱敏（含流式）+ 会话锁定
+├── mcp_server.py         ← MCP 协议适配（JSON-RPC 2.0 / stdio：initialize + tools/list + tools/call）
 ├── fraud_rules.py        ← 12 条诈骗规则 + check_fraud_risk
 ├── fraud_pipeline.py     ← 防骗流水线（规则快路径 + 多 Agent 协作 + 结构化事件流）
 ├── feedback.py           ← 防骗反馈闭环：用户纠错 JSONL 落盘待复核
@@ -186,10 +191,10 @@ python eval.py --quick     # 快速模式（每类 5 条）
 
 ### ⚠️ 安全提示（部署前必读）
 
-默认监听 `127.0.0.1`（仅本机可访问），且**未设置 `API_AUTH_KEY` 时认证完全关闭**，工具包含 `execute_code`（子进程任意代码执行）与 `/rag/upload` 文档上传。
+默认监听 `127.0.0.1`（仅本机可访问），且**未设置 `API_AUTH_KEY` / `API_TOKENS` 时认证完全关闭**，工具包含 `execute_code`（子进程任意代码执行）与 `/rag/upload` 文档上传。
 
 - 本机开发 / 学习：默认配置就安全，`localhost` 只有你自己能访问。
-- 局域网 / 公网演示：**必须在 `.env` 显式设置 `HOST=0.0.0.0` 并配置 `API_AUTH_KEY`**，否则任何能访问 9000 端口的人都能匿名执行代码。
+- 局域网 / 公网演示：**必须在 `.env` 显式设置 `HOST=0.0.0.0` 并配置 `API_AUTH_KEY` 或 `API_TOKENS`**，否则启动阶段 fail-closed 直接拒绝，避免任何能访问 9000 端口的人匿名执行代码。
 
 ```bash
 # .env 增加两行
@@ -219,6 +224,7 @@ API_AUTH_KEY=换成你自己的强随机串
   - 告警：`monitoring/alerts.yml` —— LLM 失败率 >20% / 429 速率 >1/s / 5xx / LLM 连续零成功
   - Grafana：`http://localhost:3000`（admin/agentflow），数据源与 8 面板看板自动装配
 - CI：Python 3.10/3.11 矩阵 + `--cov-fail-under=50`；`tests/test_redis_integration.py`（@slow，需本地 Redis）
+- 测试：25 个测试文件、459 条用例（非慢速 436 passed / 5 skipped / 18 @slow）
 
 ## 核心技术
 
@@ -233,8 +239,13 @@ Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。
 
 ### 安全沙箱
 - 计算器：白名单 → compile → co_names 审查 → 空 __builtins__ + AST 计算量预检
-- 代码执行：子进程隔离 + asyncio 超时自动 kill + 输出截断
-- 输入过滤：prompt 注入拦截 + 输出 PII 脱敏
+- 代码执行：子进程隔离 / Docker 容器隔离（禁网 + 限内存/CPU/进程数）+ asyncio 超时自动清理 + 输出截断
+- 安全护栏：输入 prompt 注入拦截（含会话锁定）+ 输出 PII 脱敏（含流式增量 `StreamingOutputGuard`）
+- 认证与隔离：`API_TOKENS` 多用户令牌（兼容 `API_AUTH_KEY`）+ 会话按用户隔离 + 滑动窗口限流
+
+### MCP 协议适配
+- `mcp_server.py`：JSON-RPC 2.0 over stdio，零侵入复用工具注册表；支持 `initialize` 握手、`ping`、`tools/list`、`tools/call`
+- 可直接作为 Claude Desktop 等 MCP 客户端的子进程接入
 
 ---
 
@@ -303,10 +314,10 @@ Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。
 
 ### CI（GitHub Actions）
 - `.github/workflows/ci.yml`：push / PR 自动跑 ruff + black + pytest（排除 @slow）
-- 300+ 测试每次提交自动验证，工程素养可视化
+- 440+ 非慢速测试每次提交自动验证，工程素养可视化
 
 ### 面试清单
-- `docs/AgentFlow面试宝典.md`：按模块的项目面试问答（含话术 + 追问 + 开放题），面试前过一遍
+- `docs/03_面试总册_项目面与八股.md`（上篇 · 项目面）：按模块的项目面试问答（含话术 + 追问 + 开放题），面试前过一遍
 
 ### 架构收敛与加固（2026-12）
 
@@ -333,6 +344,16 @@ Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。
 - **Redis 状态外置 + 可观测**：限流计数迁 Redis ZSET + Lua 原子滑动窗口（失败自动降级内存）；`SessionGuard` 锁定状态经 Redis 跨 worker 共享；`metrics.py` 手写 Prometheus 指标，`GET /metrics`（需鉴权）暴露 HTTP/LLM/工具/RAG 缓存/429/401/SSE 活跃数
 - **部署安全三件**：`/metrics` 的 path 标签用路由模板 + 未知路径归并 `<unmatched>`（防时间序列基数爆炸）；`TRUST_PROXY_HEADERS` 默认关、开启后取 `X-Forwarded-For` 最右合法 IP 并校验（反代后限流仍按真实客户端）；`WEB_ALLOWED_TOOLS` 白名单可给 `/chat` 去掉 `execute_code`（留空=全部工具）
 
+### 上线后巡检（2026-12 第十轮）
+
+- **启动守卫修缺**：`HOST=0.0.0.0` 的 fail-closed 同时认可 `API_TOKENS` 与 `API_AUTH_KEY`（之前只配多用户令牌会被误拒启动）
+- **流式不卡事件循环**：`_stream_llm` 的同步 OpenAI `create()` / `next(chunk)` 全部移入 `asyncio.to_thread`，等待 chunk 期间其他 SSE 与心跳照常调度
+- **断连真取消**：防骗流水线客户端断开时 `finally` 取消后台 Orchestrator 任务，不再白烧 token
+- **历史恢复兜底**：`/chat/history` 在 Redis 无快照且本地无记忆时（MySQL 模式）从库恢复；`session_id` 校验长度/控制字符，反馈信息限制长度
+- **MCP 协议补全**：`initialize` 握手 / `notifications/initialized` / `ping` + 非对象请求、错误版本、畸形 params/arguments 全部返回规范 JSON-RPC 错误
+- **输入校验加固**：Orchestrator 过滤缺 `task`/空白子任务并限制最多 8 个；比价工具容错字符串/NaN/Inf 价格并跳过 0 元/倒置的脏市场区间；Redis 客户端懒加载加锁避免并发重复建连
+- **前端体验**：本地无鉴权模式下不再弹登录框（先探测 `/me` 的 `auth_enabled`），刷新后可直接恢复历史
+
 ---
 
 ## 技术栈
@@ -346,7 +367,7 @@ Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。
 | Bing RSS | 网页搜索（标准库直连，无需 API Key） |
 | asyncio | 异步编程 |
 | Docker + docker-compose | 容器化部署 |
-| pytest | 单元测试 (434 tests) |
+| pytest | 单元测试 (459 tests) |
 | black + ruff | 代码规范 |
 
 ---
@@ -359,7 +380,7 @@ Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。
 > - 基于 FAISS 实现向量语义检索 RAG，支持文档上传与持久化
 > - 落地校园二手交易防骗场景：12 条诈骗规则 + 比价预警 + 端到端风险评估
 > - 构建 Agent 评测框架：110 条标注用例，工具准确率 91.1%，欺诈 F1=0.84
-> - 全链路异步架构 + Docker 容器化 + 434 个单元测试 + 日志轮转
+> - 全链路异步架构 + Docker 容器化 + 459 个单元测试 + 日志轮转
 
 ---
 

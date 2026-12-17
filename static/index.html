@@ -237,14 +237,27 @@ function authHeaders(extra) {
     );
 }
 
-function updateUI() {
+async function updateUI() {
     if (apiKey) {
         loginOverlay.style.display = 'none';
         checkMe();
-    } else {
-        loginOverlay.style.display = 'flex';
-        loginKey.focus();
+        return;
     }
+    // 未填 token：先问服务端是否启用了认证——本地无鉴权模式直接放行，不弹登录框
+    try {
+        const res = await fetch('/me');
+        if (res.ok) {
+            const data = await res.json();
+            if (!data.auth_enabled) {
+                loginOverlay.style.display = 'none';
+                whoami.textContent = '';
+                loadHistory();
+                return;
+            }
+        }
+    } catch (e) { /* 网络失败按需要登录处理 */ }
+    loginOverlay.style.display = 'flex';
+    loginKey.focus();
 }
 
 // 校验令牌并显示当前用户名（多用户令牌：每个 token 对应一个用户）
@@ -328,7 +341,6 @@ document.getElementById('newSessionBtn').addEventListener('click', () => {
 
 // 加载历史对话（刷新页面后恢复）
 async function loadHistory() {
-    if (!apiKey) return;
     try {
         const res = await fetch('/chat/history?session_id=' + encodeURIComponent(sessionId), {
             headers: { 'Authorization': 'Bearer ' + apiKey },

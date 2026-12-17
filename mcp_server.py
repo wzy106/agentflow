@@ -110,19 +110,60 @@ def make_error(request_id: Any, code: int, message: str) -> dict:
     return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
 
 
-def handle_request(request: dict) -> dict:
+# MCP 协议版本（客户端 initialize 时未指定/非字符串时回退到该值）
+DEFAULT_PROTOCOL_VERSION = "2024-11-05"
+SERVER_INFO = {"name": "agentflow", "version": "1.0.0"}
+
+
+def handle_request(request: Any) -> dict:
     """处理单个 JSON-RPC 请求，返回响应。
 
-    仅支持两个方法：
-      tools/list  → 返回所有工具的 MCP 描述
-      tools/call → 调用指定工具并返回结果
+    支持的方法：
+      initialize               → 握手（协议版本 + tools 能力 + serverInfo）
+      notifications/initialized→ 握手确认通知
+      ping                     → 存活探测
+      tools/list               → 返回所有工具的 MCP 描述
+      tools/call               → 调用指定工具并返回结果
     """
-    request_id = request.get("id")
-    method = request.get("method", "")
-    params = request.get("params", {})
+    if not isinstance(request, dict):
+        return make_error(None, -32600, "请求必须是 JSON 对象")
 
-    if not method:
+    request_id = request.get("id")
+    if request.get("jsonrpc") != "2.0":
+        return make_error(request_id, -32600, 'jsonrpc 必须为 "2.0"')
+
+    method = request.get("method", "")
+    if not isinstance(method, str) or not method:
         return make_error(request_id, -32600, "缺少 method 字段")
+
+    params = request.get("params", {})
+    if params is None:
+        params = {}
+    if not isinstance(params, dict):
+        return make_error(request_id, -32602, "params 必须是对象")
+
+    # ---- 握手 / 通知 / 存活探测 ----
+    if method == "initialize":
+        requested = params.get("protocolVersion")
+        version = (
+            requested if isinstance(requested, str) and requested else DEFAULT_PROTOCOL_VERSION
+        )
+        logger.info("MCP initialize：客户端协议版本 %s", version)
+        return make_response(
+            request_id,
+            {
+                "protocolVersion": version,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": dict(SERVER_INFO),
+            },
+        )
+
+    if method == "notifications/initialized":
+        # JSON-RPC 通知：通常无 id，run_stdio 不会回写；直接给个空响应方便单元测试
+        return make_response(request_id, {})
+
+    if method == "ping":
+        return make_response(request_id, {})
 
     # ---- tools/list ----
     if method == "tools/list":
@@ -134,9 +175,13 @@ def handle_request(request: dict) -> dict:
     if method == "tools/call":
         tool_name = params.get("name", "")
         arguments = params.get("arguments", {})
+        if arguments is None:
+            arguments = {}
 
-        if not tool_name:
+        if not isinstance(tool_name, str) or not tool_name:
             return make_error(request_id, -32602, "缺少工具名称")
+        if not isinstance(arguments, dict):
+            return make_error(request_id, -32602, "arguments 必须是对象")
 
         if tool_name not in _tools:
             known = list(_tools.keys())
@@ -158,7 +203,11 @@ def handle_request(request: dict) -> dict:
 
     # ---- 未知方法 ----
     logger.warning("MCP 收到未知方法：%s", method)
-    return make_error(request_id, -32601, f"未知方法 '{method}'。支持：tools/list, tools/call")
+    return make_error(
+        request_id,
+        -32601,
+        f"未知方法 '{method}'。支持：initialize, ping, tools/list, tools/call",
+    )
 
 
 # ============================================================
@@ -197,8 +246,9 @@ def run_stdio():
 
         response = handle_request(request)
 
-        # null id 的请求是通知（notification），不需要响应
-        if request.get("id") is not None:
+        # 通知（notification）没有 id，不需要响应；非 dict 请求按错误响应
+        has_id = isinstance(request, dict) and request.get("id") is not None
+        if has_id or not isinstance(request, dict):
             sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
             sys.stdout.flush()
 

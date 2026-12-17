@@ -86,3 +86,43 @@ class TestFraudPipelineIntegration:
         result = await check_listing("二手书《Python编程从入门到实践》9成新 20元")
         assert isinstance(result, str)
         assert len(result) > 0
+
+
+class TestFraudPipelineCancellation:
+    """客户端断连：取消事件流消费必须连带取消后台多 Agent 任务，不白烧 token"""
+
+    @pytest.mark.asyncio
+    async def test_cancel_consumer_cancels_background_orchestrator(self, monkeypatch):
+        import asyncio
+        import contextlib
+
+        import fraud_pipeline
+
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        class SlowOrchestrator:
+            async def run(self, user_input, extra_context="", on_event=None):
+                started.set()
+                try:
+                    await asyncio.sleep(30)
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
+                return "不会到这里"
+
+        monkeypatch.setattr(fraud_pipeline, "Orchestrator", SlowOrchestrator)
+
+        async def consume():
+            # 不放价格：避免快路径触发 RAG 比价加载 embedding 模型拖慢用例
+            async for _ in fraud_pipeline.assess_listing_stream("二手测试信息，箱说齐全，无拆无修"):
+                pass
+
+        consumer = asyncio.create_task(consume())
+        await asyncio.wait_for(started.wait(), timeout=2)  # 后台多 Agent 已启动
+        consumer.cancel()  # 模拟 SSE 客户端断连取消
+        with contextlib.suppress(asyncio.CancelledError):
+            await consumer
+
+        await asyncio.wait_for(cancelled.wait(), timeout=2)
+        assert cancelled.is_set()

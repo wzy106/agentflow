@@ -34,6 +34,8 @@ _llm_client = shared_client
 
 # 汇总时每个子 Agent 结果最多传入的字符数——防止三路搜索结果把 prompt 撑爆
 _MAX_RESULT_CHARS = 3000
+# 单次最多执行的子任务数——防 LLM 返回超长列表导致并发线程/令牌爆炸
+_MAX_SUBTASKS = 8
 
 # ====== 专家 Agent 描述（给 LLM 拆任务看的） ======
 # 工具分配已移到 agent_factory.py 的 AGENT_BLUEPRINTS 中管理
@@ -209,8 +211,20 @@ class Orchestrator:
             return []
         # 过滤：agent 名必须在工厂蓝图中（default 除外——那是兜底，不算专家）
         valid_agents = set(self.factory.list_blueprints()) - {"default"}
-        # 逐个校验：元素可能不是 dict，不能因为一个脏元素丢掉全部有效子任务
-        return [t for t in subtasks if isinstance(t, dict) and t.get("agent") in valid_agents]
+        # 逐个校验：元素可能不是 dict；task 可能是缺失/非字符串/空白
+        # （不校验的话 dispatch/summarize 里 t["task"] 会 KeyError 或 query[:50] 崩）
+        valid: list[dict] = []
+        for t in subtasks:
+            if not isinstance(t, dict) or t.get("agent") not in valid_agents:
+                continue
+            task = t.get("task")
+            if not isinstance(task, str) or not task.strip():
+                continue
+            valid.append({"agent": t["agent"], "task": task.strip()})
+            if len(valid) >= _MAX_SUBTASKS:
+                logger.warning("子任务数量超过上限 %d，已截断", _MAX_SUBTASKS)
+                break
+        return valid
 
     # ====================================================================
     # 步骤 2：并行分派

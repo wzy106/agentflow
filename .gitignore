@@ -7,9 +7,5 @@ logs/
 docs/
 .claude/
 .vscode/
-GitHub使用指南.md
-后端学习路径.md
-后端知识入门.md
-后端速通笔记.md
-大厂实习备战计划.md
-学习笔记.md
+# 对照学习的参考仓库（本地检出的第三方项目，不随本仓库提交）
+deepseek-harness/

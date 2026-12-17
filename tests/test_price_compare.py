@@ -184,3 +184,40 @@ class TestComparePriceEdgeCases:
         # 市场高 3000，报价 3500 → 偏离 (3500-3000)/3000 = 16.7%，不到 30%
         result = compare_price("小米14", 3500.0)
         assert "高价预警" not in result
+
+
+class TestInputCoercionAndDirtyData:
+    """价格类型容错 + 市场均价脏数据跳过"""
+
+    def test_numeric_string_price_accepted(self, clean_rag):
+        from price_compare import compare_price
+
+        clean_rag.ingest(
+            "商品：测试相机 128GB 二手 9成新\n市场均价：1000-2000元\n成色影响：全新可加价", "测试"
+        )
+        result = compare_price("测试相机 128GB 二手", "1500")
+        assert "正常范围" in result
+
+    def test_non_numeric_price_rejected(self):
+        from price_compare import compare_price
+
+        assert "必须是数字" in compare_price("测试商品", "很便宜")
+        assert "必须是数字" in compare_price("测试商品", None)
+
+    def test_nan_and_inf_price_rejected(self):
+        from price_compare import compare_price
+
+        assert "必须大于 0" in compare_price("测试商品", float("nan"))
+        assert "必须大于 0" in compare_price("测试商品", float("inf"))
+
+    def test_empty_item_rejected(self):
+        from price_compare import compare_price
+
+        assert "商品描述为空" in compare_price("   ", 100)
+
+    def test_dirty_market_range_skipped(self):
+        from price_compare import _extract_market_price
+
+        # 0 元区间会导致除零、倒置区间会导致偏离方向错误 → 跳过取下一条
+        results = ["市场均价：0-100元", "市场均价：5000-1000元", "市场均价：600-900元"]
+        assert _extract_market_price(results) == (600.0, 900.0)

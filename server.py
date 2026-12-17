@@ -65,6 +65,8 @@ _session_guards = {}  # session_id -> SessionGuard（会话级安全追踪，Web
 _sessions_lock = threading.Lock()  # 记忆可能在 to_thread 里构建——字典操作加锁
 _MAX_SESSIONS = 100
 MAX_MESSAGE_CHARS = 8000  # 单条消息长度上限（防止超长输入撑爆 prompt / 内存）
+# 会话键（含用户前缀，如 "anonymous:xxx"）总长度上限——与 MySQL session_id VARCHAR(64) 对齐
+MAX_SESSION_ID_CHARS = 64
 # 同一会话串行执行：两个 /chat 并发打同一个 session_id 会把同一份记忆写乱
 _session_locks: dict = {}
 # 请求级限流器：优先 Redis（多 worker 共享配额），Redis 不可用自动降级进程内内存
@@ -280,6 +282,9 @@ def get_session_memory(session_id: str = "") -> ConversationMemory:
         return entry[0]
 
 
+_STREAM_END = object()
+
+
 async def _stream_llm(messages, tools=None):
     """流式调用 LLM，产出两类事件：
 
@@ -288,6 +293,10 @@ async def _stream_llm(messages, tools=None):
 
     主模型在尚未产出任何文本前失败时，自动降级到备用模型；
     流中途失败无法降级（前端已看到部分内容），直接 yield ("error", 信息)。
+
+    并发要点：OpenAI SDK 是同步客户端，`create()` 与 `next(stream)` 都会阻塞
+    网络读——直接在事件循环里迭代会把整个进程卡在等 chunk 上（其他 SSE、心跳
+    全停）。这里统一丢进 `asyncio.to_thread`，每片之间让出事件循环。
     """
     models = [config.primary_model]
     if config.backup_model and config.backup_model != config.primary_model:
@@ -295,8 +304,10 @@ async def _stream_llm(messages, tools=None):
     for model_name in models:
         emitted = False
         started = time.perf_counter()
+        stream_obj = None
         try:
-            stream_obj = client.chat.completions.create(
+            stream_obj = await asyncio.to_thread(
+                client.chat.completions.create,
                 model=model_name,
                 messages=messages,
                 tools=tools,
@@ -307,36 +318,46 @@ async def _stream_llm(messages, tools=None):
             )
             content_parts = []
             tool_calls = []
-            for chunk in stream_obj:
-                if not chunk.choices:
-                    continue
-                delta = chunk.choices[0].delta
-                # 文本增量 → 实时推给前端
-                if delta and delta.content:
-                    content_parts.append(delta.content)
-                    emitted = True
-                    yield ("delta", delta.content)
-                # tool_calls 是分片累积的：每个 index 一个，name/arguments 逐片拼接
-                if delta and delta.tool_calls:
-                    for tc in delta.tool_calls:
-                        if tc.index is None:
-                            continue
-                        while len(tool_calls) <= tc.index:
-                            tool_calls.append(
-                                {
-                                    "id": "",
-                                    "type": "function",
-                                    "function": {"name": "", "arguments": ""},
-                                }
-                            )
-                        slot = tool_calls[tc.index]
-                        if tc.id:
-                            slot["id"] = tc.id
-                        if tc.function:
-                            if tc.function.name:
-                                slot["function"]["name"] += tc.function.name
-                            if tc.function.arguments:
-                                slot["function"]["arguments"] += tc.function.arguments
+            iterator = iter(stream_obj)
+            try:
+                while True:
+                    chunk = await asyncio.to_thread(next, iterator, _STREAM_END)
+                    if chunk is _STREAM_END:
+                        break
+                    if not chunk.choices:
+                        continue
+                    delta = chunk.choices[0].delta
+                    # 文本增量 → 实时推给前端
+                    if delta and delta.content:
+                        content_parts.append(delta.content)
+                        emitted = True
+                        yield ("delta", delta.content)
+                    # tool_calls 是分片累积的：每个 index 一个，name/arguments 逐片拼接
+                    if delta and delta.tool_calls:
+                        for tc in delta.tool_calls:
+                            if tc.index is None:
+                                continue
+                            while len(tool_calls) <= tc.index:
+                                tool_calls.append(
+                                    {
+                                        "id": "",
+                                        "type": "function",
+                                        "function": {"name": "", "arguments": ""},
+                                    }
+                                )
+                            slot = tool_calls[tc.index]
+                            if tc.id:
+                                slot["id"] = tc.id
+                            if tc.function:
+                                if tc.function.name:
+                                    slot["function"]["name"] += tc.function.name
+                                if tc.function.arguments:
+                                    slot["function"]["arguments"] += tc.function.arguments
+            finally:
+                close = getattr(stream_obj, "close", None)
+                if callable(close):
+                    with contextlib.suppress(Exception):
+                        close()
             yield ("final", {"content": "".join(content_parts), "tool_calls": tool_calls or None})
             elapsed = time.perf_counter() - started
             metrics.inc("agentflow_llm_requests_total", {"model": model_name, "outcome": "success"})
@@ -443,6 +464,44 @@ def _invalid_message(msg: str, label: str = "消息") -> JSONResponse | None:
             {"ok": False, "error": f"{label}过长（上限 {MAX_MESSAGE_CHARS} 字符）"}, status_code=400
         )
     return None
+
+
+def _invalid_session_id(session_id: str) -> JSONResponse | None:
+    """校验会话 ID：不能超长/含控制字符（防 Redis key/DB 列膨胀与日志注入）。"""
+    if len(_scoped_sid(session_id)) > MAX_SESSION_ID_CHARS:
+        return JSONResponse(
+            {
+                "ok": False,
+                "error": f"session_id 过长（含用户前缀上限 {MAX_SESSION_ID_CHARS} 字符）",
+            },
+            status_code=400,
+        )
+    if any(ord(ch) < 32 for ch in session_id):
+        return JSONResponse({"ok": False, "error": "session_id 包含非法控制字符"}, status_code=400)
+    return None
+
+
+def _validate_startup_security(host: str) -> None:
+    """启动前安全守卫（fail-closed）：对外监听且未启用任何鉴权 → 拒绝启动。
+
+    鉴权来源包括 API_AUTH_KEY 与多用户 API_TOKENS（auth_enabled() 统一判断）——
+    只检查 api_auth_key 会导致"只配了 API_TOKENS 的部署无法启动"。
+    """
+    loopback_hosts = {"127.0.0.1", "localhost", "::1"}
+    if host not in loopback_hosts and not auth_enabled():
+        logger.critical(
+            "拒绝启动：HOST=%s 对外监听但未配置 API_AUTH_KEY / API_TOKENS——任何人可匿名调用 "
+            "execute_code 执行任意代码。请配置令牌或改回 HOST=127.0.0.1",
+            host,
+        )
+        raise SystemExit(1)
+
+    if not auth_enabled():
+        logger.warning(
+            "未配置 API_AUTH_KEY / API_TOKENS——服务无鉴权运行。默认仅监听 127.0.0.1（本机），"
+            "且含 execute_code（任意代码执行）。公网部署务必显式设置 HOST=0.0.0.0 "
+            "并同时配置令牌，否则任何人可匿名执行代码！"
+        )
 
 
 app = FastAPI(title="AgentFlow")
@@ -580,6 +639,9 @@ async def chat_endpoint(request: Request):
     session_id = body.get("session_id", "") or ""
     if not isinstance(session_id, str):
         session_id = ""
+    invalid_sid = _invalid_session_id(session_id)
+    if invalid_sid:
+        return invalid_sid
 
     # 空消息 / 超长消息直接拒绝——避免空输入或超长输入跑完整 LLM 循环
     invalid = _invalid_message(user_input)
@@ -662,13 +724,27 @@ async def metrics_endpoint():
 @app.get("/chat/history")
 async def chat_history(session_id: str = ""):
     """返回某会话的历史对话（user/assistant 文本），供前端刷新后恢复聊天记录"""
+    invalid_sid = _invalid_session_id(session_id)
+    if invalid_sid:
+        return invalid_sid
     sid = session_id or "default"
+    scoped = _scoped_sid(session_id)
     # 优先读 Redis 共享会话快照（可能由其他 worker 写入）；不可用/无缓存时回退本地记忆
-    source = await asyncio.to_thread(load_session, _scoped_sid(session_id))
+    source = await asyncio.to_thread(load_session, scoped)
     if source is None:
         with _sessions_lock:
-            entry = _sessions.get(_scoped_sid(session_id))
-        source = entry[0].messages if entry is not None else []
+            entry = _sessions.get(scoped)
+        source = entry[0].messages if entry is not None else None
+    # MySQL 模式重启/换 worker 后：本地记忆为空且 Redis 无快照 → 从库里恢复
+    if source is None and config.memory_storage == "mysql":
+        try:
+            from db import load_messages
+
+            source = await asyncio.to_thread(load_messages, scoped)
+        except Exception as e:
+            logger.warning("历史会话从 MySQL 恢复失败（session=%s）：%s", sid, e)
+            source = []
+    source = source or []
     messages = [
         {"role": m["role"], "content": m["content"]}
         for m in source
@@ -688,6 +764,9 @@ async def orchestrate_endpoint(request: Request):
     session_id = body.get("session_id", "") or ""
     if not isinstance(session_id, str):
         session_id = ""
+    invalid_sid = _invalid_session_id(session_id)
+    if invalid_sid:
+        return invalid_sid
     invalid = _invalid_message(user_input)
     if invalid:
         return invalid
@@ -722,6 +801,9 @@ async def fraud_check_endpoint(request: Request):
     session_id = body.get("session_id", "") or ""
     if not isinstance(session_id, str):
         session_id = ""
+    invalid_sid = _invalid_session_id(session_id)
+    if invalid_sid:
+        return invalid_sid
     invalid = _invalid_message(user_input, label="信息")
     if invalid:
         return invalid
@@ -755,6 +837,11 @@ async def fraud_feedback_endpoint(request: Request):
     feedback_type = body.get("feedback", "")
     if not isinstance(message, str) or not message.strip():
         return JSONResponse({"ok": False, "error": "反馈缺少原始信息"}, status_code=400)
+    if len(message) > MAX_MESSAGE_CHARS:
+        return JSONResponse(
+            {"ok": False, "error": f"反馈信息过长（上限 {MAX_MESSAGE_CHARS} 字符）"},
+            status_code=400,
+        )
     if feedback_type not in ALLOWED_FEEDBACK:
         return JSONResponse(
             {"ok": False, "error": f"feedback 必须是 {sorted(ALLOWED_FEEDBACK)} 之一"},
@@ -824,23 +911,7 @@ if __name__ == "__main__":
         config.log_dir,
     )
 
-    # fail-closed：对外监听（非回环地址）但没配鉴权 → 直接拒绝启动。
-    # 只打 warning 不够——服务一旦起来，任何人都能匿名调用 execute_code（RCE）。
-    loopback_hosts = {"127.0.0.1", "localhost", "::1"}
-    if config.host not in loopback_hosts and not config.api_auth_key:
-        logger.critical(
-            "拒绝启动：HOST=%s 对外监听但未配置 API_AUTH_KEY——任何人可匿名调用 "
-            "execute_code 执行任意代码。请设置 API_AUTH_KEY 或改回 HOST=127.0.0.1",
-            config.host,
-        )
-        raise SystemExit(1)
-
-    if not config.api_auth_key:
-        logger.warning(
-            "未配置 API_AUTH_KEY——服务无鉴权运行。默认仅监听 127.0.0.1（本机），"
-            "且含 execute_code（任意代码执行）。公网部署务必显式设置 HOST=0.0.0.0 "
-            "并同时配置 API_AUTH_KEY，否则任何人可匿名执行代码！"
-        )
+    _validate_startup_security(config.host)
 
     uvicorn.run(app, host=config.host, port=config.port, access_log=False)
     #           ^^^   ^^^^^          ^^^^              ^^^^^^^^^^^^^^^^

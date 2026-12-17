@@ -184,28 +184,36 @@ async def assess_listing_stream(text: str):
         orch.run(_CHECK_PROMPT_PREFIX + text, extra_context=text, on_event=_emit)
     )
 
-    while True:
-        getter = asyncio.create_task(queue.get())
-        done, _ = await asyncio.wait({run_task, getter}, return_when=asyncio.FIRST_COMPLETED)
-        if getter in done:
-            event = getter.result()
-        else:
-            getter.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await getter
-            event = None
-        if event is not None:
-            if "type" not in event:
-                event = {"type": "phase", **event}
-            yield event
-        if run_task.done():
-            # 把队列里剩余的进度事件全部转发出去
-            while not queue.empty():
-                event = queue.get_nowait()
+    try:
+        while True:
+            getter = asyncio.create_task(queue.get())
+            done, _ = await asyncio.wait({run_task, getter}, return_when=asyncio.FIRST_COMPLETED)
+            if getter in done:
+                event = getter.result()
+            else:
+                getter.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await getter
+                event = None
+            if event is not None:
                 if "type" not in event:
                     event = {"type": "phase", **event}
                 yield event
-            break
+            if run_task.done():
+                # 把队列里剩余的进度事件全部转发出去
+                while not queue.empty():
+                    event = queue.get_nowait()
+                    if "type" not in event:
+                        event = {"type": "phase", **event}
+                    yield event
+                break
+    finally:
+        # 客户端断连 / 生成器被提前关闭：取消还在跑的多 Agent 任务，别白烧 token。
+        # （SSE 心跳层取消的是本生成器，子任务必须在这里显式收尾）
+        if not run_task.done():
+            run_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await run_task
 
     degraded = False
     try:

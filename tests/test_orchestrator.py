@@ -403,3 +403,31 @@ class TestSummarize:
 # ====== 运行 ======
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "-s"])
+
+
+class TestDecomposeValidationExtra:
+    """子任务字段校验：缺 task / 非字符串 / 空白 / 超过上限"""
+
+    def test_missing_or_blank_task_filtered(self):
+        from orchestrator import Orchestrator
+
+        orch = Orchestrator()
+        content = json.dumps(
+            [
+                {"agent": "search"},  # 缺 task
+                {"agent": "search", "task": None},
+                {"agent": "search", "task": 123},
+                {"agent": "search", "task": "   "},
+                {"agent": "analyze", "task": "  计算 1+1  "},
+            ]
+        )
+        result = orch._parse_decompose_result(content)
+        assert result == [{"agent": "analyze", "task": "计算 1+1"}]
+
+    def test_subtask_count_capped(self):
+        from orchestrator import _MAX_SUBTASKS, Orchestrator
+
+        orch = Orchestrator()
+        content = json.dumps([{"agent": "search", "task": f"任务{i}"} for i in range(50)])
+        result = orch._parse_decompose_result(content)
+        assert len(result) == _MAX_SUBTASKS

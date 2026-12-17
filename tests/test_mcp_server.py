@@ -276,3 +276,66 @@ class TestIntegration:
 
         for name in registered_tools:
             assert name in listed_names, f"工具 '{name}' 已注册但未在 tools/list 中出现"
+
+
+class TestProtocolHandshake:
+    """MCP 握手：initialize / notifications/initialized / ping"""
+
+    def test_initialize_returns_capabilities(self):
+        resp = handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2024-11-05", "clientInfo": {"name": "t"}},
+            }
+        )
+        result = resp["result"]
+        assert result["protocolVersion"] == "2024-11-05"
+        assert result["capabilities"]["tools"] == {"listChanged": False}
+        assert result["serverInfo"]["name"] == "agentflow"
+
+    def test_initialize_defaults_version_when_missing(self):
+        from mcp_server import DEFAULT_PROTOCOL_VERSION
+
+        resp = handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+        assert resp["result"]["protocolVersion"] == DEFAULT_PROTOCOL_VERSION
+
+    def test_notifications_initialized(self):
+        resp = handle_request(
+            {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}
+        )
+        assert "error" not in resp
+        assert resp["result"] == {}
+
+    def test_ping(self):
+        resp = handle_request({"jsonrpc": "2.0", "id": 9, "method": "ping", "params": {}})
+        assert resp["id"] == 9
+        assert resp["result"] == {}
+
+
+class TestMalformedRequests:
+    """畸形 JSON-RPC 输入不崩：非对象 / 错误 jsonrpc / params 非对象 / arguments 非对象"""
+
+    def test_non_object_request(self):
+        resp = handle_request(["not", "a", "dict"])
+        assert resp["error"]["code"] == -32600
+
+    def test_wrong_jsonrpc_version(self):
+        resp = handle_request({"jsonrpc": "1.0", "id": 1, "method": "ping"})
+        assert resp["error"]["code"] == -32600
+
+    def test_params_not_object(self):
+        resp = handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": ["x"]})
+        assert resp["error"]["code"] == -32602
+
+    def test_arguments_not_object(self):
+        resp = handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "calculate", "arguments": ["1+1"]},
+            }
+        )
+        assert resp["error"]["code"] == -32602
