@@ -66,15 +66,19 @@
     }
     #login-box {
         background: #16213e; padding: 30px; border-radius: 10px;
-        border: 1px solid #0f3460; text-align: center; min-width: 320px;
+        border: 1px solid #0f3460; text-align: center; min-width: 380px;
     }
     #login-box h2 { margin-bottom: 8px; font-size: 20px; }
     #login-box p { color: #a0a0c0; font-size: 13px; margin-bottom: 16px; }
-    #login-box input {
-        width: 100%; background: #1a1a2e; border: 1px solid #0f3460;
-        border-radius: 6px; padding: 10px; color: #eee; font-size: 14px;
-        outline: none; margin-bottom: 12px;
+    #login-field {
+        display: flex; align-items: center; gap: 8px; margin-bottom: 12px;
     }
+    #login-box input {
+        flex: 1; min-width: 0; background: #1a1a2e; border: 1px solid #0f3460;
+        border-radius: 6px; padding: 10px; color: #eee; font-size: 14px;
+        outline: none;
+    }
+    #login-hint { flex: none; color: #a0a0c0; font-size: 12px; white-space: nowrap; }
     #login-box button {
         background: #533483; color: #fff; border: none;
         border-radius: 6px; padding: 10px 24px; cursor: pointer; font-size: 14px;
@@ -163,10 +167,13 @@
 <div id="login-overlay">
     <div id="login-box">
         <h2>AgentFlow</h2>
-        <p>请输入 API Key 以继续</p>
-        <input id="loginKey" type="password" placeholder="API Key" autofocus>
+        <p>请输入访问令牌以继续</p>
+        <div id="login-field">
+            <input id="loginKey" type="password" placeholder="访问令牌" autofocus>
+            <span id="login-hint">由管理员发放</span>
+        </div>
         <button id="loginBtn">进入</button>
-        <div id="login-error">API Key 无效，请重试</div>
+        <div id="login-error">访问令牌无效，请重试</div>
     </div>
 </div>
 <header>

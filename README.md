@@ -117,7 +117,7 @@ RAG 向量检索
 ```
 myagent/
 ├── server.py             ← FastAPI Web 服务 + SSE 流式 + 接口端点
-├── static/index.html     ← 前端页面（对话 + 防骗检查卡片，与后端代码解耦）
+├── static/index.html     ← 前端页面（对话 + 防骗检查卡片 + 访问令牌登录框，与后端代码解耦）
 ├── agent.py              ← Agent 核心：ReAct 循环 + 模型降级 + 可注入模型/client
 ├── orchestrator.py       ← 多 Agent 调度器：拆 → 派 → 合
 ├── agent_factory.py      ← Agent 工厂：蓝图 + 缓存 + 动态创建
@@ -181,6 +181,8 @@ OPENAI_MODEL=qwen2.5:7b
 ```bash
 python server.py           # Web 服务 → http://localhost:9000
 ```
+
+打开页面后，在登录框输入 `.env` 中 `API_AUTH_KEY` 或 `API_TOKENS` 里的某个访问令牌（由管理员发放）；本地开发可清空这两个配置以关闭认证。
 
 ### 5. 跑评测
 
@@ -352,7 +354,7 @@ Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。
 - **历史恢复兜底**：`/chat/history` 在 Redis 无快照且本地无记忆时（MySQL 模式）从库恢复；`session_id` 校验长度/控制字符，反馈信息限制长度
 - **MCP 协议补全**：`initialize` 握手 / `notifications/initialized` / `ping` + 非对象请求、错误版本、畸形 params/arguments 全部返回规范 JSON-RPC 错误
 - **输入校验加固**：Orchestrator 过滤缺 `task`/空白子任务并限制最多 8 个；比价工具容错字符串/NaN/Inf 价格并跳过 0 元/倒置的脏市场区间；Redis 客户端懒加载加锁避免并发重复建连
-- **前端体验**：本地无鉴权模式下不再弹登录框（先探测 `/me` 的 `auth_enabled`），刷新后可直接恢复历史
+- **前端体验**：本地无鉴权模式下不再弹登录框（先探测 `/me` 的 `auth_enabled`），刷新后可直接恢复历史；登录框文案统一为「访问令牌」，旁注「由管理员发放」
 
 ---
 
