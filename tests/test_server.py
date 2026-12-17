@@ -518,3 +518,75 @@ class TestStreamNonBlocking:
         assert stream.closed is True
         # 总共阻塞约 0.36s；如果阻塞事件循环 ticks 会是 0，正常应调度几十次
         assert ticks >= 5
+
+
+class TestHealthReady:
+    """就绪探针：必需依赖（配置了 MySQL 时）/ 可选依赖（Redis）分开报告"""
+
+    def test_health_ready_whitelisted_and_local_memory(self, client, monkeypatch):
+        import server as server_mod
+
+        monkeypatch.setattr(server_mod.config, "memory_storage", "memory")
+        monkeypatch.setattr(server_mod.config, "cache_enabled", False)
+        resp = client.get("/health/ready")  # 不带 Authorization：探针免鉴权
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is True
+        assert data["status"] == "ready"
+        assert data["checks"]["llm"]["ok"] is True
+        assert data["checks"]["mysql"]["mode"] == "memory"
+
+    def test_health_ready_mysql_down_returns_503(self, client, monkeypatch):
+        import db
+        import server as server_mod
+
+        monkeypatch.setattr(server_mod.config, "memory_storage", "mysql")
+        monkeypatch.setattr(server_mod.config, "cache_enabled", False)
+
+        def boom():
+            raise RuntimeError("mysql down")
+
+        monkeypatch.setattr(db, "ping", boom)
+        resp = client.get("/health/ready")
+        assert resp.status_code == 503
+        data = resp.json()
+        assert data["ok"] is False
+        assert data["status"] == "not_ready"
+        assert data["checks"]["mysql"]["ok"] is False
+
+    def test_health_ready_redis_down_degraded_but_200(self, client, monkeypatch):
+        import redis_cache
+        import server as server_mod
+
+        monkeypatch.setattr(server_mod.config, "memory_storage", "memory")
+        monkeypatch.setattr(server_mod.config, "cache_enabled", True)
+        monkeypatch.setattr(redis_cache, "ping", lambda: False)
+        resp = client.get("/health/ready")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is True
+        assert data["status"] == "degraded"
+        assert data["checks"]["redis"]["ok"] is False
+
+
+class TestRagUploadCapacity:
+    def test_upload_rejected_when_knowledge_base_full(self, client, monkeypatch, clean_rag):
+        import server as server_mod
+
+        clean_rag.ingest(
+            "这是一段用于占位的知识库文档内容，长度足够大于三十个字符以确保能够入库成功。",
+            "占位",
+        )
+        monkeypatch.setattr(server_mod.config, "rag_max_chunks", 1)
+        resp = client.post(
+            "/rag/upload",
+            json={
+                "text": "新的上传内容应该被容量上限拦截，不会再被写入知识库索引数据里面。",
+                "source": "测试",
+            },
+            headers=client.auth_headers,
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is False
+        assert "容量上限" in data["error"]

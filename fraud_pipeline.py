@@ -68,9 +68,10 @@ def extract_price(text: str) -> float | None:
         return None
 
 
-def assess_listing_fast(text: str) -> dict:
+def assess_listing_fast(text: str, with_price: bool = True) -> dict:
     """确定性快路径评估——纯本地规则 + 可选 RAG 比价，不调用 LLM。
 
+    with_price=False 时跳过 RAG 比价（规则快路径评测用：不加载 embedding 模型/知识库）。
     返回结构化结果，字段：
       alert_level / alert_label / hits / quoted_price / price_report / advice / summary
     """
@@ -88,7 +89,7 @@ def assess_listing_fast(text: str) -> dict:
 
     quoted_price = extract_price(text)
     price_report = ""
-    if quoted_price is not None:
+    if quoted_price is not None and with_price:
         try:
             price_report = compare_price(text, quoted_price)
         except Exception as e:

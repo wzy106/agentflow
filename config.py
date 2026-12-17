@@ -101,6 +101,8 @@ class Config:
     # 检索策略：vector=纯 FAISS 向量（默认，行为与旧版一致）/ bm25=纯关键词 /
     # hybrid=向量 + BM25 的 RRF 融合（推荐用于型号/价格等精确词较多的库）
     rag_retriever = os.getenv("RAG_RETRIEVER", "vector").strip().lower() or "vector"
+    # 知识库容量上限（总文档块数）；<=0 表示不限制。防止上传把内存/持久化文件撑爆
+    rag_max_chunks = _get_int("RAG_MAX_CHUNKS", "5000")
     # 答案可达性校验：过滤掉明显不支持查询型号/编号的候选块（防"库里没有的型号"被硬凑召回）
     rag_answerability_check = os.getenv("RAG_ANSWERABILITY_CHECK", "true").lower() in (
         "true",
@@ -113,6 +115,8 @@ class Config:
     # 多用户令牌：逗号分隔的 "token:用户名"，如 "tok-alice:alice,tok-bob:bob"
     # 与 API_AUTH_KEY 可共存（API_AUTH_KEY 视为用户 admin）；两者都空 = 不启用认证
     api_tokens = os.getenv("API_TOKENS", "")
+    # 管理员用户名（逗号分隔）；用户 admin（API_AUTH_KEY 映射）默认也是管理员
+    admin_users = os.getenv("ADMIN_USERS", "")
     # 限流：每个用户（未启用认证时按客户端 IP）每分钟最多请求数；<=0 关闭限流
     rate_limit_per_minute = _get_int("RATE_LIMIT_PER_MINUTE", "120")
 

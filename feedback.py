@@ -52,17 +52,39 @@ def save_feedback(payload: dict) -> dict:
     return record
 
 
-def load_feedback(limit: int = 50) -> list[dict]:
-    """读取最近 limit 条反馈（供复核脚本/统计使用）。"""
-    path = Path(FEEDBACK_PATH)
-    if not path.exists():
+def load_feedback(limit: int | None = 50, path: Path | str | None = None) -> list[dict]:
+    """读取最近 limit 条反馈（limit=None 或 <=0 读取全部；供复核脚本/统计使用）。"""
+    target = Path(path) if path is not None else Path(FEEDBACK_PATH)
+    if not target.exists():
         return []
     with _lock:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        lines = target.read_text(encoding="utf-8").splitlines()
+    if limit is not None and limit > 0:
+        lines = lines[-limit:]
     records = []
-    for line in lines[-limit:]:
+    for line in lines:
         try:
             records.append(json.loads(line))
         except json.JSONDecodeError:
             continue
     return records
+
+
+def summarize_feedback(records: list[dict]) -> dict:
+    """汇总反馈分布：按反馈类型 / 预测等级 / 待复核样本计数。
+
+    用于复核脚本输出统计：误报（false_positive）用于查规则/阈值是否过严；
+    漏报（false_negative）用于补规则或评测集。
+    """
+    by_type: dict[str, int] = {}
+    by_level: dict[str, int] = {}
+    for rec in records:
+        fb = str(rec.get("feedback") or "other")
+        lvl = str(rec.get("predicted_level") or "unknown")
+        by_type[fb] = by_type.get(fb, 0) + 1
+        by_level[lvl] = by_level.get(lvl, 0) + 1
+    return {
+        "total": len(records),
+        "by_type": by_type,
+        "by_predicted_level": by_level,
+    }

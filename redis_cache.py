@@ -97,6 +97,20 @@ def set(key: str, value, ttl=_DEFAULT_TTL) -> None:
         logger.warning("Redis set 失败：%s", e)
 
 
+def ping() -> bool:
+    """健康检查：Redis 可达且 PING 成功返回 True（不可用/未启用返回 False）。"""
+    if not config.cache_enabled:
+        return False
+    client = _get_client()
+    if client is None:
+        return False
+    try:
+        return bool(client.ping())
+    except Exception as e:
+        logger.warning("Redis ping 失败：%s", e)
+        return False
+
+
 def delete(key: str) -> None:
     """删除缓存（如 RAG 重新入库后清掉旧结果）。"""
     if not config.cache_enabled:

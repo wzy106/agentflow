@@ -55,6 +55,23 @@ def auth_enabled() -> bool:
     return bool(load_tokens())
 
 
+def is_admin(user: str | None = None) -> bool:
+    """当前用户是否管理员：未启用认证（本机单用户）默认放行；admin 或 ADMIN_USERS 名单。
+
+    用途：/rag/upload 这类会影响全局知识库的操作只允许管理员。
+    """
+    if not auth_enabled():
+        return True
+    if user is None:
+        user = current_user_var.get()
+    if user == "admin":  # API_AUTH_KEY 映射的用户名
+        return True
+    admins = {
+        name.strip() for name in (getattr(config, "admin_users", "") or "").split(",") if name
+    }
+    return user in admins
+
+
 def authenticate(authorization: str) -> str | None:
     """校验 Authorization: Bearer <token>，成功返回用户名，失败返回 None。
 

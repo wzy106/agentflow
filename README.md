@@ -33,7 +33,7 @@ FastAPI server.py
   │                      │    ├── analyze (calculate + execute_code + compare_price)
   │                      │    └── audit   (check_fraud_risk)
   │                      └── summarize: LLM 汇总
-  └── /metrics（Prometheus，需鉴权） /me /health /chat/history /rag/*
+  └── /metrics（Prometheus，需鉴权） /me /health /health/ready /chat/history /rag/*
 
 Agent 核心
   ├── ReAct 循环: Think → Act → Observe → Answer
@@ -129,6 +129,9 @@ myagent/
 ├── bm25.py               ← 轻量 BM25 关键词检索（中文 bigram，零第三方依赖）
 ├── eval_rag.py           ← 检索层评测：按防骗比价 / 通用文档 / 反例分组统计 + 归档对比
 ├── rag_eval_dataset.py   ← 检索评测集（150 条：防骗比价 90 + 通用文档 40 + 反例 20）
+├── eval_fraud.py         ← 防骗规则快路径评测（121 条，不调 LLM，毫秒级）
+├── fraud_eval_dataset.py ← 防骗规则评测集（正常 40 + 单规则 61 + 多规则 20）
+├── review_feedback.py    ← 反馈复核 CLI：统计反馈分布 + 筛选/导出待复核样本
 ├── memory.py             ← 对话记忆 + 滑动窗口 + 持久化回调
 ├── db.py                 ← MySQL 连接池 + 建表 + 消息读写（Day 56）
 ├── redis_cache.py        ← Redis 缓存封装（TTL + 自动降级）
@@ -194,6 +197,8 @@ python eval.py             # 全量 110 条评测
 python eval.py --quick     # 快速模式（每类 5 条）
 python eval_rag.py         # 检索层评测：Hit@1/3/5 + MRR + P50/P95，vector/bm25/hybrid 对比
 python eval_rag.py --retriever hybrid -v --repeat 3   # 单策略 + 失败详情 + 重复计时
+python eval_fraud.py       # 防骗规则快路径评测（121 条，不调 LLM）
+python review_feedback.py  # 复核防骗反馈：统计分布 + 导出待复核样本
 ```
 
 ### ⚠️ 安全提示（部署前必读）
@@ -231,7 +236,7 @@ API_AUTH_KEY=换成你自己的强随机串
   - 告警：`monitoring/alerts.yml` —— LLM 失败率 >20% / 429 速率 >1/s / 5xx / LLM 连续零成功
   - Grafana：`http://localhost:3000`（admin/agentflow），数据源与 8 面板看板自动装配
 - CI：Python 3.10/3.11 矩阵 + `--cov-fail-under=50`；`integration-redis` job 用真实 Redis 7 service 跑 `@slow` 限流/分布式锁/会话快照集成测试
-- 测试：28 个测试文件、503 条用例（非慢速 480 passed / 5 skipped / 18 @slow）
+- 测试：30 个测试文件、517 条用例（非慢速 494 passed / 5 skipped / 18 @slow）
 
 ## 核心技术
 
@@ -388,6 +393,14 @@ Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。
 - **实测（150 条）**：同域难负例 0%→100%；域外反例 BM25/hybrid 80%→100%；防骗比价三策略 Hit@3 100%、MRR 0.994
 - **第十四轮（评测可信度 + 切块 + CI 真 Redis）**：评测集标注守卫测试；Hit@1/3/5 + 3 次计时 P50/P95；Markdown 感知切块（标题路径前缀 + 代码块完整）；CI 新增 `integration-redis` job 起真实 Redis 7 service 跑 `@slow` Lua 限流/分布式锁/会话快照测试
 
+### 防骗快路径评测与安全运维（2026-12 第十五轮）
+
+- **防骗规则快路径独立评测**：`eval_fraud.py` + `fraud_eval_dataset.py`（121 条：正常 40 + 单规则 61 + 多规则 20，不调 LLM）；指标：风险二分类 P/R/F1、风险等级匹配率、规则级多标签 micro P/R/F1、正常误报数、平均耗时；`assess_listing_fast(with_price=False)` 隔离 RAG 依赖。本机实测：Precision 100% / Recall 100% / F1 1.000，规则级 F1 1.000，正常样本误报 0，平均 0.038ms
+- **反馈复核工具**：`review_feedback.py` 统计 `data/feedback.jsonl` 的反馈类型/预测等级分布，支持 `--type false_positive|false_negative` 筛选和 `--export` 导出待复核 JSONL（人工确认后补规则/评测集）
+- **知识库写保护**：启用认证时 `/rag/upload` 仅管理员可调用（`admin` 或 `ADMIN_USERS` 名单，普通用户 403）；未启用认证的本机模式保持放行
+- **容量上限**：`RAG_MAX_CHUNKS`（默认 5000）达到上限后拒绝上传，防止内存/持久化文件被撑爆
+- **就绪探针 `/health/ready`**（免鉴权）：区分 `ready / degraded / not_ready`——MySQL（mysql 模式下必需，失败返回 503）、Redis（可选降级记 degraded 仍 200）、LLM 配置；`/health` 保持纯 liveness
+
 ---
 
 ## 技术栈
@@ -401,7 +414,7 @@ Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。
 | Bing RSS | 网页搜索（标准库直连，无需 API Key） |
 | asyncio | 异步编程 |
 | Docker + docker-compose | 容器化部署 |
-| pytest | 单元测试 (503 tests) |
+| pytest | 单元测试 (517 tests) |
 | black + ruff | 代码规范 |
 
 ---
@@ -414,7 +427,7 @@ Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。
 > - 基于 FAISS 实现向量语义检索 RAG，支持文档上传与持久化
 > - 落地校园二手交易防骗场景：12 条诈骗规则 + 比价预警 + 端到端风险评估
 > - 构建 Agent 评测框架：110 条标注用例，工具准确率 91.1%，欺诈 F1=0.84
-> - 全链路异步架构 + Docker 容器化 + 503 个单元测试 + 日志轮转
+> - 全链路异步架构 + Docker 容器化 + 517 个单元测试 + 日志轮转
 
 ---
 

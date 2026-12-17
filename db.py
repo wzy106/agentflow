@@ -146,6 +146,18 @@ def init_db() -> None:
         _pool.release(conn)
 
 
+def ping() -> bool:
+    """健康检查：从连接池借一条连接执行 SELECT 1（失败抛异常，由调用方降级）。"""
+    conn = _pool.acquire()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1")
+            cur.fetchone()
+        return True
+    finally:
+        _pool.release(conn)
+
+
 def save_message(session_id: str, msg: dict) -> None:
     """写一条消息（含 assistant 的 tool_calls 结构）。"""
 

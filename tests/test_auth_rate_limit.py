@@ -244,3 +244,50 @@ class TestMemoryLimiterBounds:
         assert limiter.allow("old2", now=0.5)
         assert limiter.allow("fresh", now=100.0)  # 旧 key 全部过期 → 先清过期
         assert set(limiter._events) == {"fresh"}
+
+
+class TestRagUploadAdminOnly:
+    """启用认证时 /rag/upload 仅管理员可写；普通用户可以检索但不能污染全局知识库"""
+
+    def test_non_admin_forbidden_admin_allowed(self, monkeypatch, clean_rag):
+        from server import config
+
+        monkeypatch.setattr(config, "api_auth_key", "")
+        monkeypatch.setattr(config, "api_tokens", "tok-alice:alice,tok-ops:ops")
+        monkeypatch.setattr(config, "admin_users", "ops")
+        client = _make_client()
+        payload = {
+            "text": "这是一段足够长的知识库测试文档内容，用于验证上传权限控制是否生效。",
+            "source": "权限测试",
+        }
+        r_alice = client.post(
+            "/rag/upload",
+            json=payload,
+            headers={"Authorization": "Bearer tok-alice"},
+        )
+        assert r_alice.status_code == 403
+        assert r_alice.json()["ok"] is False
+
+        r_ops = client.post(
+            "/rag/upload",
+            json=payload,
+            headers={"Authorization": "Bearer tok-ops"},
+        )
+        assert r_ops.status_code == 200
+        assert r_ops.json()["ok"] is True
+
+    def test_auth_disabled_local_mode_allows_upload(self, monkeypatch, clean_rag):
+        from server import config
+
+        monkeypatch.setattr(config, "api_auth_key", "")
+        monkeypatch.setattr(config, "api_tokens", "")
+        client = _make_client()
+        r = client.post(
+            "/rag/upload",
+            json={
+                "text": "本机无认证模式下上传文档应该继续放行，避免破坏本地开发体验。",
+                "source": "本地测试",
+            },
+        )
+        assert r.status_code == 200
+        assert r.json()["ok"] is True

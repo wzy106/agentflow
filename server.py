@@ -32,6 +32,7 @@ from auth import (
     auth_enabled,
     authenticate,
     current_user_var,
+    is_admin,
     load_tokens,
     resolve_client_ip,
 )
@@ -72,7 +73,7 @@ _session_locks: dict = {}
 # 请求级限流器：优先 Redis（多 worker 共享配额），Redis 不可用自动降级进程内内存
 _rate_limiter = RedisRateLimiter(limit=config.rate_limit_per_minute)
 # 免认证/限流的路径：首页、API 文档、健康检查
-_AUTH_WHITELIST = ("/", "/docs", "/openapi.json", "/health")
+_AUTH_WHITELIST = ("/", "/docs", "/openapi.json", "/health", "/health/ready")
 # 护栏状态外置到 Redis（多 worker 共享会话锁定/可疑计数）；TTL 24h
 _GUARD_STATE_TTL = 86400
 # 分布式会话锁：TTL 60s（后台每 1/3 TTL 自动续期）；等锁上限 30s
@@ -93,6 +94,7 @@ _METRIC_PATH_FALLBACKS = frozenset(
         "/docs",
         "/openapi.json",
         "/health",
+        "/health/ready",
         "/chat",
         "/chat/history",
         "/orchestrate",
@@ -861,7 +863,9 @@ async def fraud_feedback_endpoint(request: Request):
 # ====== RAG 文档上传 ======
 @app.post("/rag/upload")
 async def rag_upload(request: Request):
-    """上传文本到知识库"""
+    """上传文本到知识库（启用认证时仅管理员可写；未启用认证的本机模式放行）"""
+    if auth_enabled() and not is_admin():
+        return JSONResponse({"ok": False, "error": "需要管理员权限才能上传知识库"}, status_code=403)
     body = await _read_json_object(request)
     if body is None:
         return JSONResponse({"ok": False, "error": "请求体必须是合法的 JSON 对象"}, status_code=400)
@@ -874,6 +878,8 @@ async def rag_upload(request: Request):
         return {"ok": False, "error": "内容过长（上限 200000 字符）"}
     if not isinstance(source, str):
         source = "上传文档"
+    if config.rag_max_chunks > 0 and len(rag.chunks) >= config.rag_max_chunks:
+        return {"ok": False, "error": f"知识库已达容量上限（{config.rag_max_chunks} 块）"}
 
     # model.encode 是 CPU 密集操作——放到独立线程执行，避免阻塞事件循环
     count = await asyncio.to_thread(rag.ingest, text, source)
@@ -893,8 +899,60 @@ async def rag_search(q: str = ""):
 
 @app.get("/health")
 async def health():
-    """健康检查（容器/负载均衡探活用，免鉴权）"""
+    """存活探针（liveness）：进程能响应即 up，不依赖外部组件（免鉴权）"""
     return {"ok": True, "status": "up"}
+
+
+@app.get("/health/ready")
+async def health_ready():
+    """就绪探针（readiness）：检查必需/可选依赖，并区分 ready / degraded / not_ready。
+
+    - MySQL：memory_storage=mysql 时是必需项（连不上 → 503 not_ready）
+    - Redis：可选降级项（挂了业务仍可回源；状态 degraded，但 HTTP 仍 200）
+    - LLM 配置：primary_model / base_url 非空即视为已配置（不实际调 LLM，避免探针花钱）
+    """
+    checks: dict = {}
+    required_ok = True
+
+    if config.memory_storage == "mysql":
+        try:
+            import db
+
+            mysql_ok = await asyncio.to_thread(db.ping)
+        except Exception as e:
+            logger.warning("readiness: MySQL 检查失败：%s", e)
+            mysql_ok = False
+        checks["mysql"] = {"ok": mysql_ok, "required": True}
+        required_ok = required_ok and mysql_ok
+    else:
+        checks["mysql"] = {"ok": True, "required": False, "mode": "memory"}
+
+    if config.cache_enabled:
+        try:
+            import redis_cache
+
+            redis_ok = await asyncio.to_thread(redis_cache.ping)
+        except Exception:
+            redis_ok = False
+        checks["redis"] = {"ok": redis_ok, "required": False}
+    else:
+        checks["redis"] = {"ok": True, "required": False, "disabled": True}
+
+    llm_ok = bool(config.primary_model and config.base_url)
+    checks["llm"] = {"ok": llm_ok, "required": True, "model": config.primary_model}
+    required_ok = required_ok and llm_ok
+
+    degraded = any(not check["ok"] for check in checks.values())
+    if not required_ok:
+        status = "not_ready"
+    elif degraded:
+        status = "degraded"
+    else:
+        status = "ready"
+    return JSONResponse(
+        {"ok": required_ok, "status": status, "checks": checks},
+        status_code=200 if required_ok else 503,
+    )
 
 
 # ====== 启动服务器 ======
