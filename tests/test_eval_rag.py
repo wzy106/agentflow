@@ -44,6 +44,9 @@ class TestEvaluateCase:
         result_text = "[来源：data/market_prices.txt] (相关度：0.1)\niPhone 14 128GB 3500-4200"
         row = evaluate_case(_StubRAG([result_text]), case, top_k=3)
         assert row["hit"] is True
+        assert row["hit_at_1"] is True
+        assert row["hit_at_3"] is True
+        assert row["hit_at_5"] is True
         assert row["kw_recall"] == 1.0
         assert row["mrr"] == 1.0
         assert row["subcategory"] == "direct"
@@ -71,7 +74,21 @@ class TestEvaluateCase:
         relevant = "[来源：data/market_prices.txt] (相关度：0.2)\niPhone 14 128GB 3500 4200"
         row = evaluate_case(_StubRAG([unrelated, relevant]), case, top_k=3)
         assert row["hit"] is True
+        assert row["hit_at_1"] is False
+        assert row["hit_at_3"] is True
         assert abs(row["mrr"] - 0.5) < 1e-9
+
+    def test_hit_at_cutoffs_differ(self):
+        from eval_rag import evaluate_case
+
+        case = _case("fp_d01")
+        unrelated = "[来源：README.md] (相关度：0.1)\n无关"
+        relevant = "[来源：data/market_prices.txt] (相关度：0.2)\niPhone 14 128GB 3500 4200"
+        row = evaluate_case(_StubRAG([unrelated, unrelated, unrelated, relevant]), case, top_k=3)
+        assert row["hit_at_1"] is False
+        assert row["hit_at_3"] is False
+        assert row["hit_at_5"] is True
+        assert row["hit"] is False  # hit 是 top_k（默认 3）口径
 
     def test_negative_case_expects_empty(self):
         from eval_rag import evaluate_case
@@ -166,14 +183,61 @@ class TestComputeMetrics:
 
         assert compute_retrieval_metrics([]) == {}
 
+    def test_percentile_latency_ms(self):
+        from eval_rag import _percentile_ms
+
+        values = [0.01, 0.02, 0.03]
+        assert abs(_percentile_ms(values, 50) - 20.0) < 1e-9
+        assert abs(_percentile_ms(values, 95) - 29.0) < 1e-9
+        assert _percentile_ms([], 50) == 0.0
+
+    def test_repeat_runs_and_p50_p95(self):
+        from eval_rag import compute_retrieval_metrics
+
+        row = {
+            "category": "fraud_price",
+            "subcategory": "direct",
+            "expect_empty": False,
+            "hit": True,
+            "hit_at_1": True,
+            "hit_at_3": True,
+            "hit_at_5": True,
+            "kw_recall": 1.0,
+            "mrr": 1.0,
+            "elapsed": 0.02,
+            "elapsed_runs": [0.01, 0.02, 0.03],
+        }
+        m = compute_retrieval_metrics([row])
+        assert abs(m["avg_time_ms"] - 20.0) < 1e-6
+        assert abs(m["p50_time_ms"] - 20.0) < 1e-6
+        assert abs(m["p95_time_ms"] - 29.0) < 1e-6
+
 
 class TestArchiveAndDelta:
     def _metrics(self, hit_rate=0.9, mrr=0.7, avg_ms=12.5):
         return {
             "total": 150,
             "avg_time_ms": avg_ms,
-            "fraud_price": {"count": 90, "hit_rate": hit_rate, "keyword_recall": 0.9, "mrr": mrr},
-            "general_docs": {"count": 40, "hit_rate": 0.8, "keyword_recall": 0.8, "mrr": 0.7},
+            "p50_time_ms": avg_ms,
+            "p95_time_ms": avg_ms + 5,
+            "fraud_price": {
+                "count": 90,
+                "hit_rate": hit_rate,
+                "hit_at_1": hit_rate,
+                "hit_at_3": hit_rate,
+                "hit_at_5": hit_rate,
+                "keyword_recall": 0.9,
+                "mrr": mrr,
+            },
+            "general_docs": {
+                "count": 40,
+                "hit_rate": 0.8,
+                "hit_at_1": 0.7,
+                "hit_at_3": 0.8,
+                "hit_at_5": 0.85,
+                "keyword_recall": 0.8,
+                "mrr": 0.7,
+            },
             "negative": {
                 "count": 20,
                 "no_result_accuracy": 0.5,
@@ -202,9 +266,14 @@ class TestArchiveAndDelta:
         index_rec = json.loads((tmp_path / "index.jsonl").read_text(encoding="utf-8"))
         assert index_rec["retriever"] == "vector"
         assert index_rec["fraud_hit_rate"] == 0.9
+        assert index_rec["fraud_hit_at_1"] == 0.9
+        assert index_rec["docs_hit_at_5"] == 0.85
+        assert index_rec["p95_time_ms"] == 17.5
         assert index_rec["domain_out_accuracy"] == 1.0
 
         delta = eval_rag.format_metric_delta(self._metrics(hit_rate=1.0, avg_ms=10.0), prev)
-        assert "防骗 Hit@k" in delta and "+10.0pt" in delta
+        assert "防骗 Hit@3" in delta and "+10.0pt" in delta
+        assert "通用文档 Hit@5" in delta
+        assert "P95 耗时" in delta
         assert "-2.50ms" in delta
         assert "难负例准确率" in delta

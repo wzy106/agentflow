@@ -290,22 +290,84 @@ class VectorRAG:
 
     @classmethod
     def _split_chunks(cls, text: str) -> list[str]:
-        """按空行分段；过长段落用重叠滑动窗口切成多块（不再静默截断丢内容）"""
-        chunks = []
-        for para in re.split(r"\n\s*\n", text.strip()):
-            para = para.strip()
-            if len(para) < cls._MIN_CHUNK_LEN:
-                continue
-            if len(para) <= cls._CHUNK_SIZE:
-                chunks.append(para)
-                continue
-            step = cls._CHUNK_SIZE - cls._CHUNK_OVERLAP
-            for start in range(0, len(para), step):
-                piece = para[start : start + cls._CHUNK_SIZE]
+        """Markdown 感知切块（兼容普通纯文本）。
+
+        比原来"按空行直接 split"多做了三件事：
+          1. 标题（#/##/###...）作为上下文前缀带入本节每个块——
+             表格/代码块离开了标题，向量模型就不知道它在讲"技术栈"还是"安全沙箱"；
+          2. fenced code block（```...```）整体保留，不因代码内部有空行被切碎；
+          3. 普通段落仍按空行切分，超长正文用重叠滑动窗口切（每块 ≤ _CHUNK_SIZE）。
+        过短正文（< _MIN_CHUNK_LEN）跳过——标题前缀不计入最短长度。
+        """
+        chunks: list[str] = []
+        heading_re = re.compile(r"^(#{1,6})\s+")
+        headings: dict[int, str] = {}
+
+        def current_prefix() -> str:
+            # 把当前标题路径（# → ## → ###）作为上下文前缀：
+            # 小节内容离开标题后（如表格只写"策略/结果"）向量模型不知道主题；
+            # 一级标题同时承担文档名作用，保证"AgentFlow 是什么"这类查询能命中。
+            stack = [headings[level] for level in sorted(headings)]
+            return ("\n".join(stack) + "\n") if stack else ""
+
+        def emit(body: str, prefix: str) -> None:
+            body = body.strip()
+            if len(body) < cls._MIN_CHUNK_LEN:
+                return
+            room = max(cls._CHUNK_SIZE - len(prefix), 100)
+            if len(body) <= room:
+                chunks.append(prefix + body)
+                return
+            step = max(room - cls._CHUNK_OVERLAP, 1)
+            for start in range(0, len(body), step):
+                piece = body[start : start + room]
                 if len(piece) >= cls._MIN_CHUNK_LEN:
-                    chunks.append(piece)
-                if start + cls._CHUNK_SIZE >= len(para):
+                    chunks.append(prefix + piece)
+                if start + room >= len(body):
                     break
+
+        buffer: list[str] = []
+        fence_buffer: list[str] = []
+        in_fence = False
+
+        def flush_buffer() -> None:
+            nonlocal buffer
+            body = "\n".join(buffer).strip()
+            buffer = []
+            if body:
+                emit(body, current_prefix())
+
+        for line in (text or "").splitlines():
+            stripped = line.strip()
+            if in_fence:
+                fence_buffer.append(line)
+                if stripped.startswith("```"):
+                    in_fence = False
+                    emit("\n".join(fence_buffer), current_prefix())
+                    fence_buffer = []
+                continue
+            if stripped.startswith("```"):
+                flush_buffer()
+                in_fence = True
+                fence_buffer = [line]
+                continue
+            heading_match = heading_re.match(line)
+            if heading_match:
+                flush_buffer()
+                level = len(heading_match.group(1))
+                headings[level] = stripped
+                # 更深的子标题不再属于新章节
+                for deeper in [lvl for lvl in headings if lvl > level]:
+                    del headings[deeper]
+                continue
+            if not stripped:
+                flush_buffer()
+                continue
+            buffer.append(line)
+
+        flush_buffer()
+        if fence_buffer:  # 未闭合的代码块也别丢
+            emit("\n".join(fence_buffer), current_prefix())
         return chunks
 
     def ingest(self, text: str, source: str = "上传文件") -> int:

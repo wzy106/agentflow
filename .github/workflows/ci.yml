@@ -1,10 +1,12 @@
-# ====== CI：push / PR 自动跑 规范检查 + 单元测试 ======
+# ====== CI：push / PR 自动跑 规范检查 + 单元测试 + Redis 集成测试 ======
 # 触发：push 到 master、任何 PR
 # 内容：ruff 静态检查 + black 格式检查 + pytest（排除 @slow 的真实 LLM/DB 集成测试）
+#      + 独立 job 用真实 Redis service 跑 @slow Redis 集成测试（Lua 限流/分布式锁/会话快照）
 #
-# 为什么不跑 @slow 测试？
+# 为什么不跑 @slow 测试（主 job）？
 #   → 它们依赖本地 Ollama / DeepSeek key / MySQL / Redis / Docker daemon，
-#     CI 沙箱里都没有。真实 LLM 集成测试留给本地手动跑。
+#     CI 沙箱里没有。真实 LLM 集成测试留给本地手动跑；
+#     Redis 相关 @slow 用例在 integration-redis job 里用 service 容器真跑。
 name: CI
 
 on:
@@ -48,3 +50,32 @@ jobs:
 
       - name: Run unit tests + coverage (exclude slow LLM/DB integration)
         run: python -m pytest tests/ -q -k "not slow" --cov --cov-report=term-missing --cov-fail-under=50
+
+  integration-redis:
+    # 真实 Redis 集成测试（@slow）：用 GitHub Actions service 容器起 Redis 7
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+    env:
+      API_AUTH_KEY: ci-test-key
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies (locked)
+        run: pip install -r requirements.lock
+
+      - name: Run Redis integration tests (real Redis service)
+        run: python -m pytest tests/test_redis_integration.py -q -m slow --cov=auth --cov=distributed_lock --cov=session_store --cov=redis_cache --cov-report=term-missing

@@ -371,3 +371,49 @@ class TestAnswerabilityGate:
         assert clean_rag.retrieve("iPhone 16 128GB 二手价格")
         monkeypatch.setattr(rag_mod.config, "rag_answerability_check", True)
         assert clean_rag.retrieve("iPhone 16 128GB 二手价格") == []
+
+
+class TestMarkdownChunking:
+    """Markdown 感知切块：标题上下文、代码块完整、长章节保留标题"""
+
+    def test_heading_prefix_carried_into_chunks(self):
+        from rag import VectorRAG
+
+        text = (
+            "# AgentFlow\n\n"
+            "## 技术栈\n\n"
+            "后端使用 Python FastAPI，向量检索使用 FAISS 与中文 embedding 模型。\n\n"
+            "## 安全\n\n"
+            "计算器采用白名单、compile、co_names 与空 __builtins__ 四层沙箱。"
+        )
+        chunks = VectorRAG._split_chunks(text)
+        assert any("## 技术栈" in c and "FastAPI" in c for c in chunks)
+        assert any("## 安全" in c and "白名单" in c for c in chunks)
+        # 标题不会串到别的章节
+        assert not any("## 安全" in c and "FastAPI" in c for c in chunks)
+
+    def test_fenced_code_block_not_split_by_inner_blank_lines(self):
+        from rag import VectorRAG
+
+        text = (
+            "## 示例\n\n"
+            "```python\n"
+            "def main():\n"
+            "    value = 'first-part'\n"
+            "\n"
+            "    return 'second-part'\n"
+            "```\n"
+        )
+        chunks = VectorRAG._split_chunks(text)
+        assert len(chunks) == 1
+        assert "first-part" in chunks[0] and "second-part" in chunks[0]
+        assert chunks[0].startswith("## 示例")
+
+    def test_long_section_split_keeps_heading_and_size_limit(self):
+        from rag import VectorRAG
+
+        text = "## 长章节\n\n" + ("这是一段很长的说明文字，用来验证滑窗切块。" * 80)
+        chunks = VectorRAG._split_chunks(text)
+        assert len(chunks) > 1
+        assert all(c.startswith("## 长章节") for c in chunks)
+        assert all(len(c) <= VectorRAG._CHUNK_SIZE for c in chunks)
