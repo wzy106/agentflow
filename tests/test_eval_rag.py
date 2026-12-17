@@ -1,5 +1,5 @@
 """
-eval_rag.py 单元测试 —— 检索评测指标 / 归档对比（不加载 embedding 模型）
+eval_rag.py 单元测试 —— 检索评测指标 / 分组统计 / 归档对比（不加载 embedding 模型）
 """
 
 import json
@@ -15,41 +15,58 @@ class _StubRAG:
         return self._results[:top_k]
 
 
+def _case(cid):
+    from rag_eval_dataset import CASES
+
+    return next(c for c in CASES if c["id"] == cid)
+
+
+class TestDatasetShape:
+    def test_total_and_groups(self):
+        from collections import Counter
+
+        from rag_eval_dataset import CASES
+
+        assert len(CASES) == 150
+        cats = Counter(c["category"] for c in CASES)
+        assert cats == {"fraud_price": 90, "general_docs": 40, "negative": 20}
+        subs = Counter(c["subcategory"] for c in CASES)
+        assert subs["direct"] == 30 and subs["paraphrase"] == 30 and subs["attribute"] == 30
+        assert subs["domain_out"] == 10 and subs["hard_negative"] == 10
+        assert len({c["id"] for c in CASES}) == 150
+
+
 class TestEvaluateCase:
     def test_hit_requires_source_and_all_keywords(self):
         from eval_rag import evaluate_case
-        from rag_eval_dataset import CASES
 
-        case = next(c for c in CASES if c["id"] == "price_001")
+        case = _case("fp_d01")
         result_text = "[来源：data/market_prices.txt] (相关度：0.1)\niPhone 14 128GB 3500-4200"
         row = evaluate_case(_StubRAG([result_text]), case, top_k=3)
         assert row["hit"] is True
         assert row["kw_recall"] == 1.0
         assert row["mrr"] == 1.0
+        assert row["subcategory"] == "direct"
 
     def test_miss_and_partial_keyword_recall(self):
         from eval_rag import evaluate_case
-        from rag_eval_dataset import CASES
 
-        case = next(c for c in CASES if c["id"] == "price_001")
-        # 来源不对：即使关键词全中也不算 hit
+        case = _case("fp_d01")
         wrong_source = "[来源：README.md] (相关度：0.1)\niPhone 14 128GB 3500-4200"
         row = evaluate_case(_StubRAG([wrong_source]), case, top_k=3)
         assert row["hit"] is False
         assert row["mrr"] == 0.0
 
-        # 来源对但缺关键词：kw_recall 部分得分
         partial = "[来源：data/market_prices.txt] (相关度：0.1)\niPhone 14 128GB"
         row = evaluate_case(_StubRAG([partial]), case, top_k=3)
         assert row["hit"] is False
         assert 0 < row["kw_recall"] < 1.0
-        assert row["mrr"] > 0  # 第一条含任意关键词即算相关
+        assert row["mrr"] > 0
 
     def test_mrr_uses_first_relevant_rank(self):
         from eval_rag import evaluate_case
-        from rag_eval_dataset import CASES
 
-        case = next(c for c in CASES if c["id"] == "price_001")
+        case = _case("fp_d01")
         unrelated = "[来源：README.md] (相关度：0.1)\n完全无关内容"
         relevant = "[来源：data/market_prices.txt] (相关度：0.2)\niPhone 14 128GB 3500 4200"
         row = evaluate_case(_StubRAG([unrelated, relevant]), case, top_k=3)
@@ -58,11 +75,11 @@ class TestEvaluateCase:
 
     def test_negative_case_expects_empty(self):
         from eval_rag import evaluate_case
-        from rag_eval_dataset import CASES
 
-        case = next(c for c in CASES if c["id"] == "neg_002")
+        case = _case("neg_d02")
         ok = evaluate_case(_StubRAG([]), case, top_k=3)
         assert ok["hit"] is True
+        assert ok["subcategory"] == "domain_out"
         false_positive = evaluate_case(
             _StubRAG(["[来源：README.md] (相关度：0.1)\n误召回"]), case, top_k=3
         )
@@ -70,45 +87,79 @@ class TestEvaluateCase:
 
 
 class TestComputeMetrics:
-    def test_aggregates_positive_and_negative(self):
-        from eval_rag import compute_retrieval_metrics
-
-        rows = [
+    def _rows(self):
+        return [
             {
-                "category": "market",
+                "category": "fraud_price",
+                "subcategory": "direct",
                 "expect_empty": False,
                 "hit": True,
                 "kw_recall": 1.0,
                 "mrr": 1.0,
-                "elapsed": 0.02,
+                "elapsed": 0.01,
             },
             {
-                "category": "docs",
+                "category": "fraud_price",
+                "subcategory": "paraphrase",
                 "expect_empty": False,
                 "hit": False,
                 "kw_recall": 0.5,
                 "mrr": 0.5,
-                "elapsed": 0.04,
+                "elapsed": 0.03,
+            },
+            {
+                "category": "general_docs",
+                "subcategory": "docs",
+                "expect_empty": False,
+                "hit": True,
+                "kw_recall": 1.0,
+                "mrr": 0.8,
+                "elapsed": 0.02,
             },
             {
                 "category": "negative",
+                "subcategory": "domain_out",
                 "expect_empty": True,
                 "hit": True,
                 "kw_recall": 1.0,
                 "mrr": 1.0,
+                "elapsed": 0.01,
+            },
+            {
+                "category": "negative",
+                "subcategory": "hard_negative",
+                "expect_empty": True,
+                "hit": False,
+                "kw_recall": 0.0,
+                "mrr": 0.0,
                 "elapsed": 0.03,
             },
         ]
-        metrics = compute_retrieval_metrics(rows)
-        assert metrics["total"] == 3
-        assert metrics["positive_cases"] == 2
-        assert metrics["negative_cases"] == 1
-        assert metrics["hit_rate"] == 0.5
-        assert metrics["keyword_recall"] == 0.75
-        assert metrics["mrr"] == 0.75
-        assert metrics["no_result_accuracy"] == 1.0
-        assert abs(metrics["avg_time_ms"] - 30.0) < 1e-6
-        assert metrics["by_category"]["market"]["hit_rate"] == 1.0
+
+    def test_groups_are_separate(self):
+        """防骗比价 / 通用文档 / 反例 三组指标互不混算"""
+        from eval_rag import compute_retrieval_metrics
+
+        m = compute_retrieval_metrics(self._rows())
+        assert m["total"] == 5
+        # 防骗组只看 fraud_price
+        assert m["fraud_price"]["count"] == 2
+        assert m["fraud_price"]["hit_rate"] == 0.5
+        assert m["fraud_price"]["keyword_recall"] == 0.75
+        assert m["fraud_price"]["mrr"] == 0.75
+        # 通用文档组独立
+        assert m["general_docs"]["count"] == 1
+        assert m["general_docs"]["hit_rate"] == 1.0
+        assert m["general_docs"]["mrr"] == 0.8
+        # 反例组拆分域外/难负例
+        assert m["negative"]["count"] == 2
+        assert m["negative"]["no_result_accuracy"] == 0.5
+        assert m["negative"]["domain_out_accuracy"] == 1.0
+        assert m["negative"]["hard_negative_accuracy"] == 0.0
+        # 子类别细分
+        assert m["by_subcategory"]["direct"]["hit_rate"] == 1.0
+        assert m["by_subcategory"]["paraphrase"]["hit_rate"] == 0.0
+        assert abs(m["avg_time_ms"] - 20.0) < 1e-6
 
     def test_empty_rows_returns_empty(self):
         from eval_rag import compute_retrieval_metrics
@@ -117,17 +168,25 @@ class TestComputeMetrics:
 
 
 class TestArchiveAndDelta:
+    def _metrics(self, hit_rate=0.9, mrr=0.7, avg_ms=12.5):
+        return {
+            "total": 150,
+            "avg_time_ms": avg_ms,
+            "fraud_price": {"count": 90, "hit_rate": hit_rate, "keyword_recall": 0.9, "mrr": mrr},
+            "general_docs": {"count": 40, "hit_rate": 0.8, "keyword_recall": 0.8, "mrr": 0.7},
+            "negative": {
+                "count": 20,
+                "no_result_accuracy": 0.5,
+                "domain_out_accuracy": 1.0,
+                "hard_negative_accuracy": 0.0,
+            },
+        }
+
     def test_save_find_and_delta(self, tmp_path, monkeypatch):
         import eval_rag
 
         monkeypatch.setattr(eval_rag, "ARCHIVE_DIR", tmp_path)
-        metrics = {
-            "hit_rate": 0.9,
-            "keyword_recall": 0.8,
-            "mrr": 0.7,
-            "no_result_accuracy": 1.0,
-            "avg_time_ms": 12.5,
-        }
+        metrics = self._metrics()
         assert eval_rag.find_latest_report("vector", 3) is None
 
         path = eval_rag.save_report([], metrics, "vector", 3)
@@ -136,24 +195,16 @@ class TestArchiveAndDelta:
 
         prev = eval_rag.find_latest_report("vector", 3)
         assert prev is not None
-        assert prev["metrics"]["hit_rate"] == 0.9
-        # 其它策略/top_k 互不干扰
+        assert prev["metrics"]["fraud_price"]["hit_rate"] == 0.9
         assert eval_rag.find_latest_report("hybrid", 3) is None
         assert eval_rag.find_latest_report("vector", 5) is None
 
-        delta = eval_rag.format_metric_delta(
-            {
-                "hit_rate": 1.0,
-                "keyword_recall": 0.75,
-                "mrr": 0.9,
-                "no_result_accuracy": 1.0,
-                "avg_time_ms": 10.0,
-            },
-            prev,
-        )
-        assert "+10.0pt" in delta
+        index_rec = json.loads((tmp_path / "index.jsonl").read_text(encoding="utf-8"))
+        assert index_rec["retriever"] == "vector"
+        assert index_rec["fraud_hit_rate"] == 0.9
+        assert index_rec["domain_out_accuracy"] == 1.0
+
+        delta = eval_rag.format_metric_delta(self._metrics(hit_rate=1.0, avg_ms=10.0), prev)
+        assert "防骗 Hit@k" in delta and "+10.0pt" in delta
         assert "-2.50ms" in delta
-        assert (
-            json.loads((tmp_path / "index.jsonl").read_text(encoding="utf-8"))["retriever"]
-            == "vector"
-        )
+        assert "难负例准确率" in delta

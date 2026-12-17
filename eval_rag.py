@@ -9,12 +9,11 @@ RAG 检索评测 —— 只测检索层（不调 LLM），对比 vector / bm25 /
     python eval_rag.py --retriever hybrid # 只跑混合检索
     python eval_rag.py --top-k 5 -v       # 看 top-5 + 失败详情
 
-指标：
-  Hit@k          前 k 条结果同时满足"来源正确 + 期望关键词全部出现"的比例
-  Keyword Recall 期望关键词在前 k 条结果中出现的平均比例
-  MRR            第一条相关结果的倒数排名均值（越接近 1 排得越前）
-  No-result Acc  反例题返回空结果的比例（防误召回）
-  平均耗时       单次检索耗时（ms）——评测期间关闭 Redis 缓存，测真实检索
+指标（按 group 分开统计，不把通用文档能力混进防骗指标）：
+  fraud_price  —— 防骗核心比价检索（Hit@k / Keyword Recall / MRR + direct/paraphrase/attribute 细分）
+  general_docs —— 通用知识库/框架文档检索能力（Hit@k / Keyword Recall / MRR）
+  negative     —— 反例题（域外 + 同域难负例）：无结果准确率（防误召回）
+  平均耗时     —— 单次检索耗时（ms），评测期间关闭 Redis 缓存，测真实检索
 
 结果归档到 data/rag_eval/（目录已 gitignore），自动与上一次同策略/同 top_k 对比。
 """
@@ -35,6 +34,9 @@ from rag_eval_dataset import CASES, CORPUS_FILES  # noqa: E402
 
 ARCHIVE_DIR = Path(__file__).resolve().parent / "data" / "rag_eval"
 ALL_RETRIEVERS = ["vector", "bm25", "hybrid"]
+LABEL = "rag-eval-150"
+POSITIVE_GROUPS = ["fraud_price", "general_docs"]
+NEGATIVE_SUBCATEGORIES = ["domain_out", "hard_negative"]
 
 
 # ============================================================================
@@ -69,6 +71,7 @@ def evaluate_case(rag_inst: VectorRAG, case: dict, top_k: int = 3) -> dict:
         "id": case["id"],
         "query": case["query"],
         "category": case["category"],
+        "subcategory": case.get("subcategory", ""),
         "expect_empty": case["expect_empty"],
         "elapsed": elapsed,
         "num_results": len(results),
@@ -116,41 +119,71 @@ def evaluate_case(rag_inst: VectorRAG, case: dict, top_k: int = 3) -> dict:
     }
 
 
+def _mean(values):
+    return sum(values) / len(values) if values else 0.0
+
+
+def _positive_group_metrics(items: list[dict]) -> dict:
+    return {
+        "count": len(items),
+        "hit_rate": _mean([1.0 if r["hit"] else 0.0 for r in items]),
+        "keyword_recall": _mean([r["kw_recall"] for r in items]),
+        "mrr": _mean([r["mrr"] for r in items]),
+    }
+
+
+def _negative_group_metrics(items: list[dict]) -> dict:
+    return {
+        "count": len(items),
+        "no_result_accuracy": _mean([1.0 if r["hit"] else 0.0 for r in items]),
+    }
+
+
 def compute_retrieval_metrics(rows: list[dict]) -> dict:
-    """汇总各指标 + 分类别统计。"""
+    """按业务分组汇总：fraud_price / general_docs 分开；negative 看无结果准确率。"""
     total = len(rows)
     if total == 0:
         return {}
     positives = [r for r in rows if not r["expect_empty"]]
     negatives = [r for r in rows if r["expect_empty"]]
 
-    def _mean(values):
-        return sum(values) / len(values) if values else 0.0
-
-    by_cat = defaultdict(list)
+    by_cat: dict[str, list[dict]] = defaultdict(list)
+    by_sub: dict[str, list[dict]] = defaultdict(list)
     for row in rows:
         by_cat[row["category"]].append(row)
+        if row.get("subcategory"):
+            by_sub[row["subcategory"]].append(row)
+
+    category_metrics = {}
+    for cat, items in by_cat.items():
+        if all(r["expect_empty"] for r in items):
+            category_metrics[cat] = _negative_group_metrics(items)
+        else:
+            category_metrics[cat] = _positive_group_metrics(items)
+
+    subcategory_metrics = {}
+    for sub, items in by_sub.items():
+        if all(r["expect_empty"] for r in items):
+            subcategory_metrics[sub] = _negative_group_metrics(items)
+        else:
+            subcategory_metrics[sub] = _positive_group_metrics(items)
+
+    # 反例组额外把域外/难负例拆开，方便一眼看出"不误召回域外"vs"同域难负例"
+    negative_group = dict(category_metrics.get("negative", {}))
+    for sub in NEGATIVE_SUBCATEGORIES:
+        if sub in subcategory_metrics:
+            negative_group[f"{sub}_accuracy"] = subcategory_metrics[sub]["no_result_accuracy"]
 
     return {
         "total": total,
         "positive_cases": len(positives),
         "negative_cases": len(negatives),
-        "hit_rate": _mean([1.0 if r["hit"] else 0.0 for r in positives]),
-        "keyword_recall": _mean([r["kw_recall"] for r in positives]),
-        "mrr": _mean([r["mrr"] for r in positives]),
-        "no_result_accuracy": (
-            _mean([1.0 if r["hit"] else 0.0 for r in negatives]) if negatives else 1.0
-        ),
         "avg_time_ms": _mean([r["elapsed"] for r in rows]) * 1000,
-        "by_category": {
-            cat: {
-                "count": len(items),
-                "hit_rate": _mean([1.0 if r["hit"] else 0.0 for r in items]),
-                "keyword_recall": _mean([r["kw_recall"] for r in items]),
-                "mrr": _mean([r["mrr"] for r in items]),
-            }
-            for cat, items in by_cat.items()
-        },
+        "fraud_price": category_metrics.get("fraud_price", {}),
+        "general_docs": category_metrics.get("general_docs", {}),
+        "negative": negative_group,
+        "by_category": category_metrics,
+        "by_subcategory": subcategory_metrics,
     }
 
 
@@ -181,23 +214,62 @@ def run_retriever(
 
 def print_report(retriever: str, metrics: dict, top_k: int) -> None:
     print(f"  检索策略：{retriever}（top_k={top_k}）")
-    print(f"  Hit@{top_k}：{metrics['hit_rate']:.1%}（{metrics['positive_cases']} 正例）")
-    print(f"  关键词召回：{metrics['keyword_recall']:.1%}")
-    print(f"  MRR：{metrics['mrr']:.3f}")
-    print(
-        f"  无结果准确率：{metrics['no_result_accuracy']:.1%}"
-        f"（{metrics['negative_cases']} 反例）"
-    )
-    print(f"  平均耗时：{metrics['avg_time_ms']:.2f}ms")
-    for cat, cm in metrics["by_category"].items():
+    print(f"  平均耗时：{metrics['avg_time_ms']:.2f}ms（共 {metrics['total']} 条）")
+
+    fraud = metrics.get("fraud_price", {})
+    if fraud:
+        print(f"\n  【防骗核心：市场价比价 fraud_price】n={fraud['count']}")
         print(
-            f"    - {cat:<10} n={cm['count']:<2} "
-            f"Hit={cm['hit_rate']:.1%} KwRecall={cm['keyword_recall']:.1%} MRR={cm['mrr']:.3f}"
+            f"    Hit@{top_k} {fraud['hit_rate']:.1%} ｜ 关键词召回 {fraud['keyword_recall']:.1%}"
+            f" ｜ MRR {fraud['mrr']:.3f}"
         )
+        for sub in ("direct", "paraphrase", "attribute"):
+            sm = metrics["by_subcategory"].get(sub)
+            if sm:
+                print(
+                    f"      - {sub:<10} n={sm['count']:<2} Hit={sm['hit_rate']:.1%} "
+                    f"KwRecall={sm['keyword_recall']:.1%} MRR={sm['mrr']:.3f}"
+                )
+
+    docs = metrics.get("general_docs", {})
+    if docs:
+        print(f"\n  【框架能力：通用文档 general_docs（不计入防骗指标）】n={docs['count']}")
+        print(
+            f"    Hit@{top_k} {docs['hit_rate']:.1%} ｜ 关键词召回 {docs['keyword_recall']:.1%}"
+            f" ｜ MRR {docs['mrr']:.3f}"
+        )
+
+    neg = metrics.get("negative", {})
+    if neg:
+        print(f"\n  【反例 negative（期望不召回）】n={neg['count']}")
+        print(f"    无结果准确率 {neg['no_result_accuracy']:.1%}")
+        for sub in NEGATIVE_SUBCATEGORIES:
+            key = f"{sub}_accuracy"
+            if key in neg:
+                print(f"      - {sub:<14} 无结果准确率 {neg[key]:.1%}")
+
+
+def _flat_index_metrics(metrics: dict) -> dict:
+    """把分组指标拍平成一行写入 index.jsonl，方便肉眼扫归档。"""
+    fraud = metrics.get("fraud_price", {})
+    docs = metrics.get("general_docs", {})
+    neg = metrics.get("negative", {})
+    return {
+        "fraud_hit_rate": fraud.get("hit_rate"),
+        "fraud_keyword_recall": fraud.get("keyword_recall"),
+        "fraud_mrr": fraud.get("mrr"),
+        "docs_hit_rate": docs.get("hit_rate"),
+        "docs_keyword_recall": docs.get("keyword_recall"),
+        "docs_mrr": docs.get("mrr"),
+        "negative_no_result_accuracy": neg.get("no_result_accuracy"),
+        "domain_out_accuracy": neg.get("domain_out_accuracy"),
+        "hard_negative_accuracy": neg.get("hard_negative_accuracy"),
+        "avg_time_ms": metrics.get("avg_time_ms"),
+    }
 
 
 def save_report(
-    results: list[dict], metrics: dict, retriever: str, top_k: int, label: str = "rag-eval"
+    results: list[dict], metrics: dict, retriever: str, top_k: int, label: str = LABEL
 ) -> str:
     """归档本次评测（JSON + index.jsonl 追加一行），返回报告路径。"""
     directory = Path(ARCHIVE_DIR)
@@ -221,18 +293,14 @@ def save_report(
         "retriever": retriever,
         "top_k": top_k,
         "file": filename,
-        "hit_rate": metrics.get("hit_rate"),
-        "keyword_recall": metrics.get("keyword_recall"),
-        "mrr": metrics.get("mrr"),
-        "no_result_accuracy": metrics.get("no_result_accuracy"),
-        "avg_time_ms": metrics.get("avg_time_ms"),
+        **_flat_index_metrics(metrics),
     }
     with open(directory / "index.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps(index_line, ensure_ascii=False) + "\n")
     return str(directory / filename)
 
 
-def find_latest_report(retriever: str, top_k: int, label: str = "rag-eval") -> dict | None:
+def find_latest_report(retriever: str, top_k: int, label: str = LABEL) -> dict | None:
     """找上一次同策略/同 top_k 的归档报告（读不到返回 None）。"""
     directory = Path(ARCHIVE_DIR)
     index = directory / "index.jsonl"
@@ -261,29 +329,36 @@ def find_latest_report(retriever: str, top_k: int, label: str = "rag-eval") -> d
 
 
 def format_metric_delta(curr: dict, prev: dict | None) -> str:
-    """与上次归档指标做差值对比，一眼看出进退步。"""
+    """与上次归档指标按组做差值对比（缺失组跳过，兼容旧归档）。"""
     if not prev or not prev.get("metrics"):
         return ""
     pm = prev["metrics"]
     lines = ["  —— 与上次归档对比 ——"]
-    for key, name, is_pct in [
-        ("hit_rate", "Hit@k", True),
-        ("keyword_recall", "关键词召回", True),
-        ("mrr", "MRR", False),
-        ("no_result_accuracy", "无结果准确率", True),
-        ("avg_time_ms", "平均耗时", False),
-    ]:
-        if key not in curr or key not in pm:
-            continue
-        cur_v, prev_v = curr[key], pm[key]
+
+    def _delta_line(group: str, key: str, name: str, is_pct: bool):
+        cur_g = curr.get(group) or {}
+        prev_g = pm.get(group) or {}
+        if key not in cur_g or key not in prev_g:
+            return
+        cur_v, prev_v = cur_g[key], prev_g[key]
         if is_pct:
             lines.append(
                 f"  {name}：{cur_v:.1%}（上次 {prev_v:.1%}，{(cur_v - prev_v) * 100:+.1f}pt）"
             )
-        elif key == "avg_time_ms":
-            lines.append(f"  {name}：{cur_v:.2f}ms（上次 {prev_v:.2f}ms，{cur_v - prev_v:+.2f}ms）")
         else:
             lines.append(f"  {name}：{cur_v:.3f}（上次 {prev_v:.3f}，{cur_v - prev_v:+.3f}）")
+
+    _delta_line("fraud_price", "hit_rate", "防骗 Hit@k", True)
+    _delta_line("fraud_price", "keyword_recall", "防骗 关键词召回", True)
+    _delta_line("fraud_price", "mrr", "防骗 MRR", False)
+    _delta_line("general_docs", "hit_rate", "通用文档 Hit@k", True)
+    _delta_line("general_docs", "mrr", "通用文档 MRR", False)
+    _delta_line("negative", "no_result_accuracy", "反例 无结果准确率", True)
+    _delta_line("negative", "domain_out_accuracy", "域外反例准确率", True)
+    _delta_line("negative", "hard_negative_accuracy", "难负例准确率", True)
+    cur_t, prev_t = curr.get("avg_time_ms"), pm.get("avg_time_ms")
+    if cur_t is not None and prev_t is not None:
+        lines.append(f"  平均耗时：{cur_t:.2f}ms（上次 {prev_t:.2f}ms，{cur_t - prev_t:+.2f}ms）")
     return "\n".join(lines)
 
 
@@ -327,24 +402,30 @@ def main():
         config.cache_enabled = original_cache_enabled
 
     if len(summary_rows) > 1:
-        print("=" * 78)
-        print("  检索策略对比汇总")
-        print("=" * 78)
+        print("=" * 108)
+        print("  检索策略对比汇总（防骗比价 / 通用文档 / 反例 分开看）")
+        print("=" * 108)
         print(
-            f"  {'策略':<10} {'Hit@k':<9} {'关键词召回':<10} {'MRR':<8} "
-            f"{'无结果准确率':<12} {'平均耗时':<9}"
+            f"  {'策略':<8} {'防骗Hit@k':<9} {'防骗KwRecall':<12} {'防骗MRR':<8} "
+            f"{'通用Hit@k':<9} {'通用MRR':<8} {'域外反例':<8} {'难负例':<8} {'平均耗时':<9}"
         )
-        print("-" * 78)
+        print("-" * 108)
         for row in summary_rows:
+            fraud = row.get("fraud_price", {})
+            docs = row.get("general_docs", {})
+            neg = row.get("negative", {})
             print(
-                f"  {row['retriever']:<10} "
-                f"{row['hit_rate']:<9.1%} "
-                f"{row['keyword_recall']:<10.1%} "
-                f"{row['mrr']:<8.3f} "
-                f"{row['no_result_accuracy']:<12.1%} "
+                f"  {row['retriever']:<8} "
+                f"{fraud.get('hit_rate', 0):<10.1%} "
+                f"{fraud.get('keyword_recall', 0):<13.1%} "
+                f"{fraud.get('mrr', 0):<9.3f} "
+                f"{docs.get('hit_rate', 0):<10.1%} "
+                f"{docs.get('mrr', 0):<9.3f} "
+                f"{neg.get('domain_out_accuracy', 0):<9.1%} "
+                f"{neg.get('hard_negative_accuracy', 0):<9.1%} "
                 f"{row['avg_time_ms']:.2f}ms"
             )
-        print("=" * 78)
+        print("=" * 108)
 
 
 if __name__ == "__main__":
