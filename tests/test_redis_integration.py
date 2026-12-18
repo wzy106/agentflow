@@ -101,7 +101,8 @@ class TestRedisLockIntegration:
             # 模拟锁已被换主：token 不一致时 release 不能删掉别人的锁
             client.set(key, "someone-else")
             await lock.release()
-            assert client.get(key) == b"someone-else"
+            # _get_client() 配置了 decode_responses=True，读回的是 str 而不是 bytes
+            assert client.get(key) == "someone-else"
         finally:
             client.delete(key)
 

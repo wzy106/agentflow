@@ -1,7 +1,10 @@
 .env
 __pycache__/
 *.pyc
-data/
+# data/ 下运行时产物/评测归档/RAG 索引/本地 DB 不入库；
+# 例外：市场均价种子语料是评测与比价功能的代码依赖，必须纳入版本控制
+data/*
+!data/market_prices.txt
 logs/
 # 个人学习资料（八股速通/学习路线/面试笔记/复盘等）——只留本地，不进 git
 docs/
