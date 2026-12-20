@@ -32,6 +32,7 @@ _MAX_OUTPUT_CHARS = 20_000
 _DOCKER_IMAGE = "python:3.11-slim"  # 轻量 Python 镜像，无宿主文件系统/环境变量
 _PREAMBLE = "import math, json, re, itertools, collections\n"  # 前导 import，两种沙箱共用
 _docker_available = None  # docker 可用性缓存：None=未检测 / True / False
+_DOCKER_PULL_TIMEOUT = 120  # 首次拉镜像单独计时（秒），不占用代码执行超时
 
 # sys = Python 自带的系统信息模块。
 # 本文件只用 sys.executable —— 当前 Python 解释器的完整路径。
@@ -122,12 +123,7 @@ async def _run_subprocess(code: str, timeout: int) -> str:
     except asyncio.CancelledError:
         # 调用方协程被取消（超时/断连）时同样要杀掉子进程——CancelledError 是
         # BaseException，不会被下面的 except Exception 捕获，不显式处理就会漏杀。
-        if proc is not None:
-            try:
-                proc.kill()
-                await proc.wait()
-            except Exception:
-                pass
+        await _terminate(proc)
         raise
 
     except asyncio.TimeoutError:
@@ -135,17 +131,64 @@ async def _run_subprocess(code: str, timeout: int) -> str:
         # 注意：wait_for 只是"取消等待"，并不会自动杀掉子进程！
         # 不 kill 的话，`while True: pass` 这类死循环会永远在后台占 CPU。
         # 必须手动 kill + 回收，才能真正释放资源。
-        if proc is not None:
-            try:
-                proc.kill()
-                await proc.wait()  # 回收僵尸进程，防止资源泄漏
-            except Exception:
-                pass
+        await _terminate(proc)
         return f"错误：代码执行超时（>{timeout}秒）"
 
     except Exception as e:
         # 兜底——其他所有想不到的错误
         return f"错误：{e}"
+
+
+async def _terminate(proc) -> None:
+    """kill 子进程并回收（吞掉已退出等异常）——超时/取消/清理共用。"""
+    if proc is None:
+        return
+    try:
+        proc.kill()
+        await proc.wait()  # 回收僵尸进程，防止资源泄漏
+    except Exception:
+        pass
+
+
+async def _ensure_docker_image() -> None:
+    """确保镜像已就绪：缺失时先拉取，拉取耗时不挤占代码执行超时。
+
+    旧实现直接 docker run，首次会"边拉镜像边启动"，拉取时间全算在 10s 执行
+    超时里——干净机器/CI 上跑 print('hello') 都可能超时（CI Python 3.10 job
+    就因此偶发失败）。这里先 inspect；缺失就 pull（独立 120s 超时）。
+    任何失败都不在这里报错，交给后续 docker run 输出真实错误。
+    """
+    inspect = None
+    pull = None
+    try:
+        inspect = await asyncio.create_subprocess_exec(
+            "docker",
+            "image",
+            "inspect",
+            _DOCKER_IMAGE,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        rc = await asyncio.wait_for(inspect.wait(), timeout=5)
+        inspect = None  # 已退出，无需再 kill
+        if rc == 0:
+            return
+        pull = await asyncio.create_subprocess_exec(
+            "docker",
+            "pull",
+            _DOCKER_IMAGE,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await asyncio.wait_for(pull.wait(), timeout=_DOCKER_PULL_TIMEOUT)
+        pull = None
+    except asyncio.CancelledError:
+        await _terminate(inspect)
+        await _terminate(pull)
+        raise
+    except Exception:
+        await _terminate(inspect)
+        await _terminate(pull)
 
 
 async def _remove_docker_container(container_name: str) -> None:
@@ -182,6 +225,7 @@ async def _run_docker(code: str, timeout: int) -> str:
       --name          → 固定容器名，超时可 docker rm -f 精确停止
       固定镜像        → 无宿主文件系统、无宿主环境变量，天然隔离
     """
+    await _ensure_docker_image()
     container_name = f"af-exec-{uuid.uuid4().hex[:12]}"
     cmd = [
         "docker",
@@ -215,22 +259,12 @@ async def _run_docker(code: str, timeout: int) -> str:
         err = stderr.decode("utf-8", errors="replace").strip()
         return _format_output(out, err)
     except asyncio.CancelledError:
-        if proc is not None:
-            try:
-                proc.kill()
-                await proc.wait()
-            except Exception:
-                pass
+        await _terminate(proc)
         await _remove_docker_container(container_name)
         raise
 
     except asyncio.TimeoutError:
-        if proc is not None:
-            try:
-                proc.kill()
-                await proc.wait()
-            except Exception:
-                pass
+        await _terminate(proc)
         # 关键：杀掉 CLI 之后，容器本身还活着——按名字强制删掉
         await _remove_docker_container(container_name)
         return f"错误：代码执行超时（>{timeout}秒）"

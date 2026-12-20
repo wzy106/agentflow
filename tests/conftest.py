@@ -29,6 +29,20 @@ def clean_rag():
     rag.clear()
 
 
+@pytest.fixture(autouse=True)
+def disable_docker_autodetect(monkeypatch):
+    """单元测试默认固定走子进程沙箱，避免宿主 Docker 影响用例。
+
+    CI runner 自带 Docker daemon，execute_code(sandbox="auto") 会自动走容器；
+    首次 docker run 要拉 python:3.11-slim 镜像，拉取时间挤占 10s 执行超时，
+    会让 print('hello') 这类用例偶发超时（3.10 job 曾因此翻车）。
+    显式 sandbox="docker" 的用例不走 auto 检测，不受影响。
+    """
+    import code_exec
+
+    monkeypatch.setattr(code_exec, "_check_docker", lambda: False)
+
+
 @pytest.fixture
 def restore_config():
     """测试后 reload config 模块，恢复默认值——防止 TestConfigEnvOverride 的状态泄漏影响后续测试"""

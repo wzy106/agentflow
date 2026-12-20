@@ -204,3 +204,83 @@ class TestExecuteCodeCancellation:
             await task
         assert proc.killed is True
         assert removed and removed[0].startswith("af-exec-")
+
+
+class TestDockerImageEnsure:
+    """镜像拉取与代码执行超时分离（CI 3.10 首次拉镜像挤占 10s 超时翻车）"""
+
+    @pytest.mark.asyncio
+    async def test_skips_pull_when_image_present(self, monkeypatch):
+        import code_exec
+
+        calls = []
+
+        class DoneProc:
+            async def wait(self):
+                return 0
+
+            def kill(self):
+                pass
+
+        async def fake_create(*args, **kwargs):
+            calls.append(args[:2])
+            return DoneProc()
+
+        monkeypatch.setattr(code_exec.asyncio, "create_subprocess_exec", fake_create)
+        await code_exec._ensure_docker_image()
+        assert calls == [("docker", "image")]
+
+    @pytest.mark.asyncio
+    async def test_pulls_when_image_missing(self, monkeypatch):
+        import code_exec
+
+        calls = []
+        codes = iter([1, 0])
+
+        class DoneProc:
+            async def wait(self):
+                return next(codes)
+
+            def kill(self):
+                pass
+
+        async def fake_create(*args, **kwargs):
+            calls.append(args[:2])
+            return DoneProc()
+
+        monkeypatch.setattr(code_exec.asyncio, "create_subprocess_exec", fake_create)
+        await code_exec._ensure_docker_image()
+        assert calls == [("docker", "image"), ("docker", "pull")]
+
+    @pytest.mark.asyncio
+    async def test_pull_timeout_kills_process(self, monkeypatch):
+        import asyncio
+
+        import code_exec
+
+        class Inspect:
+            async def wait(self):
+                return 1
+
+            def kill(self):
+                pass
+
+        class SlowPull:
+            def __init__(self):
+                self.killed = False
+
+            async def wait(self):
+                await asyncio.sleep(30)
+
+            def kill(self):
+                self.killed = True
+
+        pull_proc = SlowPull()
+
+        async def fake_create(*args, **kwargs):
+            return Inspect() if args[1] == "image" else pull_proc
+
+        monkeypatch.setattr(code_exec.asyncio, "create_subprocess_exec", fake_create)
+        monkeypatch.setattr(code_exec, "_DOCKER_PULL_TIMEOUT", 0.05)
+        await code_exec._ensure_docker_image()  # 超时被吞掉，交给 docker run 报错
+        assert pull_proc.killed is True

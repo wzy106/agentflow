@@ -256,7 +256,7 @@ API_AUTH_KEY=换成你自己的强随机串
   - 告警：`monitoring/alerts.yml` —— LLM 失败率 >20% / 429 速率 >1/s / 5xx / LLM 连续零成功
   - Grafana：`http://localhost:3000`（admin/agentflow），数据源与 8 面板看板自动装配
 - CI：Python 3.10/3.11 矩阵 + `--cov-fail-under=50`；`integration-redis` job 用真实 Redis 7 service 跑 `@slow` 限流/分布式锁/会话快照集成测试
-- 测试：30 个测试文件、526 条用例（非慢速 504 passed / 1 skipped / 21 @slow，本机真 Redis 环境）
+- 测试：30 个测试文件、529 条用例（非慢速 507 passed / 1 skipped / 21 @slow，本机真 Redis 环境）
 
 ## 核心技术
 
@@ -363,7 +363,7 @@ Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。
 
 ### CI（GitHub Actions）
 - `.github/workflows/ci.yml`：push / PR 自动跑 ruff + black + pytest（排除 @slow）
-- 440+ 非慢速测试每次提交自动验证，工程素养可视化
+- 500+ 非慢速测试每次提交自动验证，工程素养可视化
 
 ### 面试清单
 - `docs/03_面试总册_项目面与八股.md`（上篇 · 项目面）：按模块的项目面试问答（含话术 + 追问 + 开放题），面试前过一遍
@@ -432,6 +432,12 @@ Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。
 - **代码执行取消清理**：协程被取消（`CancelledError` 属 BaseException）时同样 kill 子进程 / `docker rm -f` 容器
 - **测试与前端健壮性**：MySQL 集成测试按真实可登录探测跳过并归入 `@slow`；前端对 `/chat`、`/fraud/check` 的 429/400 等非 2xx 展示错误并解锁按钮；`review_feedback --show 0` 不再打印全部样本
 
+### CI 稳定性修复（2026-12 第十七轮）
+
+- **现象**：CI `lint-and-test (3.10)` 的 `test_simple_print` 偶发 `错误：代码执行超时（>10秒）`，3.11 与 `integration-redis` 通过
+- **根因**：GitHub runner 自带 Docker daemon，`execute_code(sandbox="auto")` 自动走容器；首次 `docker run` 边拉 `python:3.11-slim` 镜像边启动，拉取耗时挤占 10s 执行超时（覆盖率日志显示 `_run_subprocess` 成功路径 0 命中、`_run_docker` 超时分支被执行）
+- **修复**：`_ensure_docker_image()` 先 `docker image inspect`，缺失则单独 `docker pull`（独立 120s 超时，不占执行超时）；单元测试通过 `conftest.py` 的 autouse fixture 固定走子进程沙箱，避免依赖宿主 Docker；显式 `sandbox="docker"` 用例不受影响
+
 ---
 
 ## 技术栈
@@ -445,7 +451,7 @@ Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。
 | Bing RSS | 网页搜索（标准库直连，无需 API Key） |
 | asyncio | 异步编程 |
 | Docker + docker-compose | 容器化部署 |
-| pytest | 单元测试 (526 tests) |
+| pytest | 单元测试 (529 tests) |
 | black + ruff | 代码规范 |
 
 ---
@@ -458,7 +464,7 @@ Orchestrator 拆解用户意图 → 3 个专家 Agent 并行执行 → 汇总。
 > - 基于 FAISS 实现向量语义检索 RAG，支持文档上传与持久化
 > - 落地校园二手交易防骗场景：12 条诈骗规则 + 比价预警 + 端到端风险评估
 > - 构建 Agent 评测框架：110 条标注用例，工具准确率 91.1%，欺诈 F1=0.84
-> - 全链路异步架构 + Docker 容器化 + 526 个单元测试 + 日志轮转
+> - 全链路异步架构 + Docker 容器化 + 529 个单元测试 + 日志轮转
 
 ---
 
