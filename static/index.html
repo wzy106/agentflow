@@ -258,7 +258,6 @@ async function updateUI() {
             if (!data.auth_enabled) {
                 loginOverlay.style.display = 'none';
                 whoami.textContent = '';
-                loadHistory();
                 return;
             }
         }
@@ -283,11 +282,13 @@ async function checkMe() {
         const data = await res.json();
         if (data.ok) {
             whoami.textContent = data.auth_enabled ? '（用户：' + data.user + '）' : '';
+            loginError.style.display = 'none';
         }
     } catch (e) { /* 网络失败不影响使用 */ }
 }
 
 loginBtn.addEventListener('click', () => {
+    loginError.style.display = 'none';
     apiKey = loginKey.value.trim();
     if (apiKey) {
         sessionStorage.setItem('apiKey', apiKey);
@@ -385,6 +386,18 @@ async function send() {
             loginError.style.display = 'block';
             sending = false;
             sendBtn.disabled = false;
+            return;
+        }
+        if (!res.ok) {
+            let msg = '请求失败（HTTP ' + res.status + '）';
+            try {
+                const err = await res.json();
+                if (err && err.error) msg = err.error;
+            } catch (e) { /* 非 JSON 错误体 */ }
+            addMsg('ai', '错误：' + msg);
+            sending = false;
+            sendBtn.disabled = false;
+            input.focus();
             return;
         }
         const reader = res.body.getReader();
@@ -598,6 +611,18 @@ async function checkFraud() {
             checking = false;
             fraudBtn.disabled = false;
             fraudStatus.textContent = '';
+            return;
+        }
+        if (!res.ok) {
+            let msg = '请求失败（HTTP ' + res.status + '）';
+            try {
+                const err = await res.json();
+                if (err && err.error) msg = err.error;
+            } catch (e) { /* 非 JSON 错误体 */ }
+            fraudResult.textContent = '错误：' + msg;
+            fraudStatus.textContent = '分析失败';
+            checking = false;
+            fraudBtn.disabled = false;
             return;
         }
         const reader = res.body.getReader();

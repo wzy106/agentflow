@@ -117,3 +117,90 @@ class TestExecuteCodeDockerSandbox:
         result = await execute_code(code, sandbox="docker")
         assert "CONNECTED" not in result
         assert "BLOCKED" in result or "错误" in result
+
+
+class TestExecuteCodeCancellation:
+    """协程被取消时也必须回收子进程/容器（CancelledError 是 BaseException）"""
+
+    @pytest.mark.asyncio
+    async def test_cancel_kills_subprocess(self, monkeypatch):
+        import asyncio
+
+        import code_exec
+
+        class HangProc:
+            def __init__(self):
+                self.killed = False
+                self.waited = False
+                self.communicating = asyncio.Event()
+
+            async def communicate(self):
+                self.communicating.set()
+                await asyncio.sleep(30)
+
+            def kill(self):
+                self.killed = True
+
+            async def wait(self):
+                self.waited = True
+                return 0
+
+        proc = HangProc()
+
+        async def fake_create(*args, **kwargs):
+            return proc
+
+        monkeypatch.setattr(code_exec, "_check_docker", lambda: False)
+        monkeypatch.setattr(code_exec.asyncio, "create_subprocess_exec", fake_create)
+
+        task = asyncio.create_task(code_exec.execute_code("print(1)"))
+        await asyncio.wait_for(proc.communicating.wait(), timeout=1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert proc.killed is True
+        assert proc.waited is True
+
+    @pytest.mark.asyncio
+    async def test_cancel_removes_docker_container(self, monkeypatch):
+        import asyncio
+
+        import code_exec
+
+        class HangProc:
+            def __init__(self):
+                self.killed = False
+                self.waited = False
+                self.communicating = asyncio.Event()
+
+            async def communicate(self):
+                self.communicating.set()
+                await asyncio.sleep(30)
+
+            def kill(self):
+                self.killed = True
+
+            async def wait(self):
+                self.waited = True
+                return 0
+
+        proc = HangProc()
+
+        async def fake_create(*args, **kwargs):
+            return proc
+
+        removed = []
+
+        async def fake_remove(name):
+            removed.append(name)
+
+        monkeypatch.setattr(code_exec.asyncio, "create_subprocess_exec", fake_create)
+        monkeypatch.setattr(code_exec, "_remove_docker_container", fake_remove)
+
+        task = asyncio.create_task(code_exec.execute_code("print(1)", sandbox="docker"))
+        await asyncio.wait_for(proc.communicating.wait(), timeout=1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert proc.killed is True
+        assert removed and removed[0].startswith("af-exec-")

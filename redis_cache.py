@@ -34,6 +34,19 @@ _client_lock = threading.Lock()
 _DEFAULT_TTL = object()  # 哨兵：区分"未传 ttl → 用默认 TTL"和"显式 ttl=None → 永不过期"
 
 
+def _mark_failed(client, error: Exception) -> None:
+    """命令级失败后进入冷却期：置哨兵，避免后续每个请求都重复等网络超时。
+
+    只重置"当前正在用的这个 client"——避免并发下把别的线程刚重建好的新连接误标失败。
+    """
+    global _client, _failed_at
+    with _client_lock:
+        if _client is client:
+            _client = False
+            _failed_at = time.time()
+    logger.warning("Redis 操作失败，冷却期内降级为直接查询：%s", error)
+
+
 def _get_client():
     """懒加载 redis 客户端（失败后冷却重试，不会永久放弃）。"""
     global _client, _failed_at
@@ -76,9 +89,16 @@ def get(key: str):
         return None
     try:
         raw = client.get(key)
-        return json.loads(raw) if raw else None
     except Exception as e:
-        logger.warning("Redis get 失败：%s", e)
+        _mark_failed(client, e)
+        return None
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except Exception as e:
+        # 缓存值损坏是数据问题，不是 Redis 连接问题——不触发冷却
+        logger.warning("Redis 缓存值无法解析：%s", e)
         return None
 
 
@@ -92,9 +112,14 @@ def set(key: str, value, ttl=_DEFAULT_TTL) -> None:
     if ttl is _DEFAULT_TTL:
         ttl = config.rag_cache_ttl
     try:
-        client.set(key, json.dumps(value, ensure_ascii=False), ex=ttl)
+        payload = json.dumps(value, ensure_ascii=False)
     except Exception as e:
-        logger.warning("Redis set 失败：%s", e)
+        logger.warning("Redis 缓存值无法序列化：%s", e)
+        return
+    try:
+        client.set(key, payload, ex=ttl)
+    except Exception as e:
+        _mark_failed(client, e)
 
 
 def ping() -> bool:
@@ -107,7 +132,7 @@ def ping() -> bool:
     try:
         return bool(client.ping())
     except Exception as e:
-        logger.warning("Redis ping 失败：%s", e)
+        _mark_failed(client, e)
         return False
 
 
@@ -121,4 +146,4 @@ def delete(key: str) -> None:
     try:
         client.delete(key)
     except Exception as e:
-        logger.warning("Redis delete 失败：%s", e)
+        _mark_failed(client, e)

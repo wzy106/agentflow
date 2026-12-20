@@ -140,6 +140,41 @@ class TestRateLimit:
         limiter = SlidingWindowLimiter(limit=0)
         assert all(limiter.allow("k", now=float(i)) for i in range(10))
 
+    def test_reset_clears_redis_counters(self, monkeypatch):
+        """Redis 限流器的 reset 必须同时清共享计数，否则 reset 后仍会 429"""
+        import auth
+
+        class FakeRedis:
+            def __init__(self):
+                self.patterns = []
+                self.deleted = set()
+
+            def scan_iter(self, match=None, count=None):
+                self.patterns.append(match)
+                yield "ratelimit:alice"
+                yield "ratelimit:bob"
+
+            def delete(self, *keys):
+                self.deleted.update(keys)
+                return len(keys)
+
+        fake = FakeRedis()
+        monkeypatch.setattr(auth, "_redis_client", lambda: fake)
+        limiter = auth.RedisRateLimiter(limit=1, window=60)
+        limiter.reset()
+        assert fake.patterns == ["ratelimit:*"]
+        assert fake.deleted == {"ratelimit:alice", "ratelimit:bob"}
+
+    def test_reset_tolerates_redis_errors(self, monkeypatch):
+        import auth
+
+        class BrokenRedis:
+            def scan_iter(self, match=None, count=None):
+                raise RuntimeError("redis down")
+
+        monkeypatch.setattr(auth, "_redis_client", lambda: BrokenRedis())
+        auth.RedisRateLimiter(limit=1, window=60).reset()  # 不抛异常
+
     def test_third_request_returns_429(self, monkeypatch):
         from server import _rate_limiter, config
 

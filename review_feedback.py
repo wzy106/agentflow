@@ -73,12 +73,13 @@ def main():
     filtered = filter_records(records, args.type)
     if args.type:
         print(f"\n筛选 [{args.type}]：{len(filtered)} 条")
-    for rec in filtered[-args.show :]:
-        print(
-            f"  [{rec.get('id', '?')}] {rec.get('feedback', '?')} / {rec.get('predicted_level', '?')}"
-            f"｜{str(rec.get('message', ''))[:60]}"
-            + (f"｜备注：{rec.get('note')}" if rec.get("note") else "")
-        )
+    if args.show > 0:
+        for rec in filtered[-args.show :]:
+            print(
+                f"  [{rec.get('id', '?')}] {rec.get('feedback', '?')} / "
+                f"{rec.get('predicted_level', '?')}｜{str(rec.get('message', ''))[:60]}"
+                + (f"｜备注：{rec.get('note')}" if rec.get("note") else "")
+            )
 
     if args.export:
         count = export_samples(filtered, args.export)

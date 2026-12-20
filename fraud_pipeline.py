@@ -42,9 +42,10 @@ _CHECK_PROMPT_PREFIX = """请对以下二手交易信息进行全面的风险评
 # 确定性快路径：规则 + 报价提取 + 比价（不调用 LLM）
 # ====================================================================
 
-# 从二手信息里提取卖家报价：支持 "价格3800元" / "¥3800" / "3800块" 等常见写法
+# 从二手信息里提取卖家报价：支持 "价格3800元" / "价格：3800" / "¥3800" / "3800块"
 _PRICE_RE = re.compile(
-    r"(?:¥|￥|价格|报价|要价|售价)\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:元|块|RMB|rmb)"
+    r"(?:¥|￥|价格|报价|要价|售价)\s*[:：]?\s*(\d+(?:\.\d+)?)"
+    r"|(\d+(?:\.\d+)?)\s*(?:元|块|RMB|rmb)"
 )
 
 _ALERT_LABELS = {"high": "高危", "medium": "中危", "low": "低危", "none": "未见明显风险"}
@@ -184,17 +185,22 @@ async def assess_listing_stream(text: str):
     run_task = asyncio.create_task(
         orch.run(_CHECK_PROMPT_PREFIX + text, extra_context=text, on_event=_emit)
     )
+    pending_getter: asyncio.Task | None = None
 
     try:
         while True:
-            getter = asyncio.create_task(queue.get())
-            done, _ = await asyncio.wait({run_task, getter}, return_when=asyncio.FIRST_COMPLETED)
-            if getter in done:
-                event = getter.result()
+            pending_getter = asyncio.create_task(queue.get())
+            done, _ = await asyncio.wait(
+                {run_task, pending_getter}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if pending_getter in done:
+                event = pending_getter.result()
+                pending_getter = None
             else:
-                getter.cancel()
+                pending_getter.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
-                    await getter
+                    await pending_getter
+                pending_getter = None
                 event = None
             if event is not None:
                 if "type" not in event:
@@ -209,8 +215,13 @@ async def assess_listing_stream(text: str):
                     yield event
                 break
     finally:
-        # 客户端断连 / 生成器被提前关闭：取消还在跑的多 Agent 任务，别白烧 token。
+        # 客户端断连 / 生成器被提前关闭：取消还在跑的多 Agent 任务与等待中的
+        # 队列读取任务，别白烧 token，也别留下 pending task 泄漏。
         # （SSE 心跳层取消的是本生成器，子任务必须在这里显式收尾）
+        if pending_getter is not None and not pending_getter.done():
+            pending_getter.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await pending_getter
         if not run_task.done():
             run_task.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):

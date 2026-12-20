@@ -36,6 +36,9 @@ class TestFraudFastPath:
         assert extract_price("iPhone 14，价格3800元，走闲鱼") == 3800.0
         assert extract_price("只要 ¥1999") == 1999.0
         assert extract_price("2000块出") == 2000.0
+        # 冒号写法（中英文冒号）不带单位也要能提取
+        assert extract_price("价格：3800，可小刀") == 3800.0
+        assert extract_price("报价: 1999") == 1999.0
         assert extract_price("全新未拆封，面议") is None
 
     def test_suspicious_listing_high_alert_without_llm(self, monkeypatch):

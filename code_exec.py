@@ -119,6 +119,17 @@ async def _run_subprocess(code: str, timeout: int) -> str:
 
         return _format_output(out, err)
 
+    except asyncio.CancelledError:
+        # 调用方协程被取消（超时/断连）时同样要杀掉子进程——CancelledError 是
+        # BaseException，不会被下面的 except Exception 捕获，不显式处理就会漏杀。
+        if proc is not None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+        raise
+
     except asyncio.TimeoutError:
         # 第一层或第二层 wait_for 超时了
         # 注意：wait_for 只是"取消等待"，并不会自动杀掉子进程！
@@ -203,6 +214,16 @@ async def _run_docker(code: str, timeout: int) -> str:
         out = stdout.decode("utf-8", errors="replace").strip()
         err = stderr.decode("utf-8", errors="replace").strip()
         return _format_output(out, err)
+    except asyncio.CancelledError:
+        if proc is not None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+        await _remove_docker_container(container_name)
+        raise
+
     except asyncio.TimeoutError:
         if proc is not None:
             try:

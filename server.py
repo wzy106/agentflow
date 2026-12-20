@@ -881,8 +881,13 @@ async def rag_upload(request: Request):
     if config.rag_max_chunks > 0 and len(rag.chunks) >= config.rag_max_chunks:
         return {"ok": False, "error": f"知识库已达容量上限（{config.rag_max_chunks} 块）"}
 
-    # model.encode 是 CPU 密集操作——放到独立线程执行，避免阻塞事件循环
-    count = await asyncio.to_thread(rag.ingest, text, source)
+    # model.encode 是 CPU 密集操作——放到独立线程执行，避免阻塞事件循环。
+    # 容量上限在 ingest 持锁时再校验一次：上面的预检查是快路径，
+    # 并发上传或单次长文档会拆出多个块，必须防止总量冲过上限。
+    try:
+        count = await asyncio.to_thread(rag.ingest, text, source, config.rag_max_chunks)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
     return {"ok": True, "chunks": count, "total": len(rag.chunks)}
 
 

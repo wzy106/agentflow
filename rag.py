@@ -76,7 +76,9 @@ _DIGIT_RUN_RE = re.compile(r"[0-9]+")
 _NOISE_NUMBER_PATTERNS = (
     r"(?:价格|报价|售价|要价)\s*[:：]?\s*\d+(?:\.\d+)?",
     r"[¥￥]\s*\d+(?:\.\d+)?",
-    r"\d+(?:\.\d+)?\s*(?:元|块|rmb|RMB|%|％|℃|度|公里|km|kg|克|斤|次|天|小时|分钟|岁|年|个月|成新|成|新)",
+    # 只把明确的计量/成色单位当噪声："9成新" 要被剥离，但 "iPhone 16 成色好" /
+    # "iPhone 16 全新" 里的 16 是型号标识符——不能因为后面跟着"成/新"就被吃掉。
+    r"\d+(?:\.\d+)?\s*(?:元|块|rmb|RMB|%|％|℃|度|公里|km|kg|克|斤|次|天|小时|分钟|岁|年|个月|成\s*新)",
 )
 
 
@@ -287,6 +289,9 @@ class VectorRAG:
     _CHUNK_SIZE = 1000
     _CHUNK_OVERLAP = 100
     _MIN_CHUNK_LEN = 30
+    # 标题路径前缀上限：畸形超长标题会把前缀撑到接近 _CHUNK_SIZE，
+    # 正文可用空间被压到 100 字符 + 重叠 100 → 步长退化成 1，块数按字符数爆炸。
+    _MAX_PREFIX_CHARS = 300
 
     @classmethod
     def _split_chunks(cls, text: str) -> list[str]:
@@ -308,7 +313,10 @@ class VectorRAG:
             # 小节内容离开标题后（如表格只写"策略/结果"）向量模型不知道主题；
             # 一级标题同时承担文档名作用，保证"AgentFlow 是什么"这类查询能命中。
             stack = [headings[level] for level in sorted(headings)]
-            return ("\n".join(stack) + "\n") if stack else ""
+            if not stack:
+                return ""
+            prefix = "\n".join(stack) + "\n"
+            return prefix[-cls._MAX_PREFIX_CHARS :]
 
         def emit(body: str, prefix: str) -> None:
             body = body.strip()
@@ -318,7 +326,8 @@ class VectorRAG:
             if len(body) <= room:
                 chunks.append(prefix + body)
                 return
-            step = max(room - cls._CHUNK_OVERLAP, 1)
+            # 步长至少留出半个窗口，保证 blocks 数随正文长度线性增长而不是按字符数爆炸
+            step = max(room - cls._CHUNK_OVERLAP, room // 2, 1)
             for start in range(0, len(body), step):
                 piece = body[start : start + room]
                 if len(piece) >= cls._MIN_CHUNK_LEN:
@@ -370,14 +379,26 @@ class VectorRAG:
             emit("\n".join(fence_buffer), current_prefix())
         return chunks
 
-    def ingest(self, text: str, source: str = "上传文件") -> int:
-        """切块 → 向量化 → 存进 FAISS → 保存到硬盘"""
+    def ingest(self, text: str, source: str = "上传文件", max_chunks: int | None = None) -> int:
+        """切块 → 向量化 → 存进 FAISS → 保存到硬盘。
+
+        max_chunks：知识库总块数上限（<=0 或 None 时读取 config.rag_max_chunks）。
+        在持锁状态下先算新块数再入库，避免并发/单次大文档把总量冲过上限。
+        超过上限抛 ValueError（调用方转成友好错误），且不修改任何内存/磁盘状态。
+        """
         with self._lock:
             self._ensure_loaded()
             new_chunks = self._split_chunks(text)
 
             if not new_chunks:
                 return 0
+
+            limit = getattr(config, "rag_max_chunks", 0) if max_chunks is None else max_chunks
+            if limit and limit > 0 and len(self.chunks) + len(new_chunks) > limit:
+                raise ValueError(
+                    f"知识库已达容量上限（{limit} 块），本次需要新增 {len(new_chunks)} 块，"
+                    f"当前已有 {len(self.chunks)} 块"
+                )
 
             # 把文字变成向量
             vectors = self.model.encode(new_chunks)

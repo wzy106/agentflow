@@ -213,7 +213,21 @@ class RedisRateLimiter:
         return self._memory.allow(key, now=now)
 
     def reset(self) -> None:
+        """清空计数：本地内存 + Redis 中本限流器的 key（测试 / 热更新配置时用）。
+
+        只清内存不够——Redis 可用时配额计数在共享存储里，残留计数会让
+        reset 之后的下一次请求继续被 429 拦截（测试之间也会互相污染）。
+        """
         self._memory.reset()
+        client = _redis_client()
+        if client is None:
+            return
+        try:
+            keys = list(client.scan_iter(match=self._KEY_PREFIX + "*", count=200))
+            if keys:
+                client.delete(*keys)
+        except Exception as e:
+            logger.warning("Redis 限流计数重置失败（仅清空本地内存）：%s", e)
 
 
 def resolve_client_ip(x_forwarded_for: str | None, peer_host: str, trust_proxy: bool) -> str:

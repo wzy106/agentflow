@@ -10,26 +10,56 @@ import socket
 import pytest
 
 
-def socket_available(port: int) -> bool:
-    """探测本机端口是否可达（只读检查，不建立业务连接）"""
+def mysql_available() -> bool:
+    """探测 MySQL 是否真的可用当前配置登录——仅看端口会误判
+
+    本机 3306 可能被其他 MySQL 占用（凭据/库名不同），只探测端口会在
+    import 时通过 skipif，然后用例执行时抛 Access denied 让整套测试变红。
+    这里用 config 里的连接参数实际连接并 ping 一次，失败就按"未就绪"跳过。
+    """
     s = socket.socket()
     s.settimeout(1)
     try:
-        s.connect(("127.0.0.1", port))
-        return True
+        s.connect(("127.0.0.1", 3306))
     except OSError:
         return False
     finally:
         s.close()
 
+    try:
+        import pymysql
+
+        from config import config
+
+        conn = pymysql.connect(
+            host=config.mysql_host,
+            port=config.mysql_port,
+            user=config.mysql_user,
+            password=config.mysql_password,
+            database=config.mysql_db,
+            connect_timeout=2,
+            read_timeout=2,
+            write_timeout=2,
+        )
+        try:
+            conn.ping()
+        finally:
+            conn.close()
+        return True
+    except Exception:
+        return False
+
 
 needs_mysql = pytest.mark.skipif(
-    not socket_available(3306), reason="MySQL 未运行（docker compose up -d mysql）"
+    not mysql_available(),
+    reason="MySQL 不可用（需 docker compose up -d mysql 且配置账号可登录）",
 )
 
 
 class TestDBStorage:
-    """MySQL 读写往返"""
+    """MySQL 读写往返（真实数据库集成，归入 @slow）"""
+
+    pytestmark = pytest.mark.slow
 
     @needs_mysql
     def test_save_and_load_roundtrip(self):

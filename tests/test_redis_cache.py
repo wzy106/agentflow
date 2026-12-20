@@ -49,6 +49,28 @@ class TestRedisCacheDegrade:
             pytest.skip("Redis 正在运行，跳过降级路径测试")
         assert get("some-key") is None
 
+    def test_command_failure_enters_cooldown(self, monkeypatch):
+        """连接突然断开：一次失败后进入冷却，后续请求不再反复等超时"""
+        import redis_cache
+
+        class FlakyRedis:
+            def __init__(self):
+                self.calls = 0
+
+            def get(self, key):
+                self.calls += 1
+                raise ConnectionError("redis down")
+
+        fake = FlakyRedis()
+        monkeypatch.setattr(config, "cache_enabled", True)
+        monkeypatch.setattr(redis_cache, "_client", fake)
+        monkeypatch.setattr(redis_cache, "_failed_at", 0.0)
+
+        assert redis_cache.get("k") is None
+        assert redis_cache._client is False
+        assert redis_cache.get("k") is None
+        assert fake.calls == 1  # 冷却期内直接降级，不再打到故障连接
+
 
 class TestRedisCacheIntegration:
     """Redis 真连接（标 @slow）"""

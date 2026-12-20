@@ -126,3 +126,8 @@ class TestFraudPipelineCancellation:
 
         await asyncio.wait_for(cancelled.wait(), timeout=2)
         assert cancelled.is_set()
+        # 队列读取任务也必须一并取消，不能留下 pending task（否则 asyncio 退出告警/泄漏）
+        leftover = [
+            t for t in asyncio.all_tasks() if t is not asyncio.current_task() and not t.done()
+        ]
+        assert leftover == []

@@ -4,6 +4,8 @@ rag.py 单元测试 —— FAISS 向量 RAG
 注意：ingest() 只保留 len(para) > 30 的段落，测试文本需要足够长。
 """
 
+import pytest
+
 
 class TestVectorRAGInit:
     """初始化"""
@@ -76,6 +78,18 @@ class TestVectorRAGIngest:
         assert clean_rag.index.ntotal == 2
         assert len(clean_rag.chunks) == 2
         assert clean_rag.sources == ["doc1", "doc2"]
+
+    def test_ingest_rejects_when_exceeding_max_chunks(self, clean_rag):
+        """单次上传多个块也不能冲破上限；拒绝时不得留下半截状态"""
+        text = (
+            "第一段文档内容：用于验证容量上限检查在新增多个文档块时同样生效。\n\n"
+            "第二段文档内容：即使当前知识库为空，本次新增块数超过上限也要整批拒绝。\n\n"
+            "第三段文档内容：拒绝后内存与 FAISS 索引应保持原样，不能只写入一部分。"
+        )
+        with pytest.raises(ValueError, match="容量上限"):
+            clean_rag.ingest(text, "测试", max_chunks=2)
+        assert clean_rag.chunks == []
+        assert clean_rag.index.ntotal == 0
 
 
 class TestVectorRAGRetrieve:
@@ -347,6 +361,13 @@ class TestAnswerabilityGate:
 
         assert chunk_supports_identifiers("今天天气怎么样", self.IPHONE14) is True
 
+    def test_condition_words_after_model_number_are_not_noise(self):
+        """型号后面紧跟 成色/新机 时不能把型号数字当噪声剥掉"""
+        from rag import chunk_supports_identifiers
+
+        assert chunk_supports_identifiers("iPhone 16 成色极佳的二手价格", self.IPHONE14) is False
+        assert chunk_supports_identifiers("iPhone 16 新机二手价格", self.IPHONE14) is False
+
     def test_hard_negative_returns_empty_for_all_strategies(self, clean_rag):
         clean_rag.ingest(self.IPHONE14, "market")
         clean_rag.ingest(
@@ -416,4 +437,13 @@ class TestMarkdownChunking:
         chunks = VectorRAG._split_chunks(text)
         assert len(chunks) > 1
         assert all(c.startswith("## 长章节") for c in chunks)
+        assert all(len(c) <= VectorRAG._CHUNK_SIZE for c in chunks)
+
+    def test_pathological_long_heading_does_not_explode_chunks(self):
+        """超长标题前缀不能让可用窗口退化到 100、步长退化到 1"""
+        from rag import VectorRAG
+
+        text = "# " + ("超长标题" * 300) + "\n\n" + ("这是一段正常正文内容用于验证切块。" * 100)
+        chunks = VectorRAG._split_chunks(text)
+        assert 1 < len(chunks) <= 10
         assert all(len(c) <= VectorRAG._CHUNK_SIZE for c in chunks)

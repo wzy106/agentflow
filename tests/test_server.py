@@ -590,3 +590,24 @@ class TestRagUploadCapacity:
         data = resp.json()
         assert data["ok"] is False
         assert "容量上限" in data["error"]
+
+    def test_upload_rejected_when_new_chunks_exceed_capacity(self, client, monkeypatch, clean_rag):
+        """知识库未满但单次上传拆出的新块会把总量顶超上限 → 整批拒绝且不落库"""
+        import server as server_mod
+
+        monkeypatch.setattr(server_mod.config, "rag_max_chunks", 2)
+        text = (
+            "第一段文档内容：用于验证容量上限检查在新增多个文档块时同样生效。\n\n"
+            "第二段文档内容：即使当前知识库为空，本次新增块数超过上限也要整批拒绝。\n\n"
+            "第三段文档内容：拒绝后内存与 FAISS 索引应保持原样，不能只写入一部分。"
+        )
+        resp = client.post(
+            "/rag/upload",
+            json={"text": text, "source": "测试"},
+            headers=client.auth_headers,
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is False
+        assert "容量上限" in data["error"]
+        assert clean_rag.chunks == []
